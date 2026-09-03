@@ -1,0 +1,38 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: sentineliq-postgres
+    environment:
+      POSTGRES_USER: sentineliq
+      POSTGRES_PASSWORD: sentineliq_dev
+      POSTGRES_DB: sentineliq
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
+  backend:
+    build: ./backend
+    container_name: sentineliq-backend
+    environment:
+      DATABASE_URL: postgresql://sentineliq:sentineliq_dev@postgres:5432/sentineliq
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+    volumes:
+      - ./backend:/app
+
+  ollama:
+    image: ollama/ollama
+    container_name: sentineliq-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+
+volumes:
+  pgdata:
+  ollama_data:
