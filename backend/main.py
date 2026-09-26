@@ -4,9 +4,11 @@ import psycopg2
 import psycopg2.extras
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from datetime import timedelta
 from dotenv import load_dotenv
-
 load_dotenv()
+import pandas as pd
+from xgboost import XGBRegressor
 
 WAZUH_INDEXER_URL = os.getenv("WAZUH_INDEXER_URL")
 WAZUH_USER = os.getenv("WAZUH_USER")
@@ -58,7 +60,7 @@ def ingest_alerts():
         response = requests.get(
             query_url,
             auth=(WAZUH_USER, WAZUH_PASSWORD),
-            json=query_body,
+            json=query_body,               
             verify=False,
             timeout=10,
         )
@@ -84,6 +86,7 @@ def ingest_alerts():
                 """
                 INSERT INTO alerts (wazuh_alert_id, timestamp, rule_id, severity, source_ip, destination_ip, host, description, raw_json)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (wazuh_alert_id) DO NOTHING
                 """,
                 (
                     wazuh_id,
@@ -107,3 +110,186 @@ def ingest_alerts():
 
     except Exception as e:
         return {"ingested": 0, "error": str(e)}
+CORRELATION_WINDOW_MINUTES = 5
+
+
+def severity_label(level):
+    if level is None:
+        return "Low"
+    if level >= 15:
+        return "Critical"
+    if level >= 12:
+        return "High"
+    if level >= 7:
+        return "Medium"
+    return "Low"
+
+
+@app.post("/incidents/correlate")
+def correlate_alerts():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute(
+            """
+            SELECT a.alert_id, a.timestamp, a.host, a.severity, a.source_ip
+            FROM alerts a
+            LEFT JOIN incident_alerts ia ON a.alert_id = ia.alert_id
+            WHERE ia.alert_id IS NULL
+            ORDER BY a.host, a.timestamp
+            """
+        )
+        rows = cur.fetchall()
+
+        incidents_created = 0
+        alerts_linked = 0
+        group = []
+        current_host = None
+        last_timestamp = None
+
+        def flush_group(g):
+            nonlocal incidents_created, alerts_linked
+            if not g:
+                return
+            host = g[0][2]
+            severities = [r[3] for r in g if r[3] is not None]
+            max_sev = max(severities) if severities else 0
+            first_seen = min(r[1] for r in g)
+            last_seen = max(r[1] for r in g)
+            source_ip = g[0][4]
+            title = f"Correlated activity on {host} ({len(g)} alerts)"
+
+            cur.execute(
+                """
+                INSERT INTO incidents (title, severity, host, source_ip, first_seen, last_seen, status)
+                VALUES (%s, %s, %s, %s, %s, %s, 'open')
+                RETURNING incident_id
+                """,
+                (title, severity_label(max_sev), host, source_ip, first_seen, last_seen),
+            )
+            incident_id = cur.fetchone()[0]
+            incidents_created += 1
+
+            for r in g:
+                cur.execute(
+                    "INSERT INTO incident_alerts (incident_id, alert_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+                    (incident_id, r[0]),
+                )
+                alerts_linked += 1
+
+        for row in rows:
+            alert_id, ts, host, severity, source_ip = row
+            if current_host != host:
+                flush_group(group)
+                group = [row]
+                current_host = host
+                last_timestamp = ts
+                continue
+
+            if last_timestamp is not None and (ts - last_timestamp) > timedelta(minutes=CORRELATION_WINDOW_MINUTES):
+                flush_group(group)
+                group = [row]
+            else:
+                group.append(row)
+            last_timestamp = ts
+
+        flush_group(group)
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {"incidents_created": incidents_created, "alerts_linked": alerts_linked}
+
+    except Exception as e:
+        return {"incidents_created": 0, "error": str(e)}
+def compute_incident_features(cur, incident_id):
+    cur.execute(
+        """
+        SELECT a.severity, a.rule_id, a.source_ip, a.timestamp
+        FROM incident_alerts ia
+        JOIN alerts a ON ia.alert_id = a.alert_id
+        WHERE ia.incident_id = %s
+        """,
+        (incident_id,),
+    )
+    rows = cur.fetchall()
+    if not rows:
+        return None
+
+    severities = [r[0] for r in rows if r[0] is not None]
+    rule_ids = set(r[1] for r in rows if r[1] is not None)
+    source_ips = set(r[2] for r in rows if r[2] is not None)
+    timestamps = [r[3] for r in rows if r[3] is not None]
+
+    alert_count = len(rows)
+    max_severity = max(severities) if severities else 0
+    avg_severity = sum(severities) / len(severities) if severities else 0
+    distinct_rules = len(rule_ids)
+    distinct_ips = len(source_ips)
+    time_span_seconds = (max(timestamps) - min(timestamps)).total_seconds() if len(timestamps) > 1 else 0
+
+    return {
+        "alert_count": alert_count,
+        "max_severity": max_severity,
+        "avg_severity": avg_severity,
+        "distinct_rules": distinct_rules,
+        "distinct_ips": distinct_ips,
+        "time_span_seconds": time_span_seconds,
+    }
+
+
+def heuristic_seed_score(features):
+    score = (
+        features["alert_count"] * 3
+        + features["max_severity"] * 6
+        + features["distinct_rules"] * 4
+        + features["distinct_ips"] * 5
+    )
+    return min(100, round(score, 2))
+
+
+@app.post("/incidents/score")
+def score_incidents():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT incident_id FROM incidents")
+        incident_ids = [r[0] for r in cur.fetchall()]
+
+        feature_rows = []
+        seed_scores = []
+        valid_ids = []
+
+        for iid in incident_ids:
+            feats = compute_incident_features(cur, iid)
+            if feats is None:
+                continue
+            feature_rows.append(feats)
+            seed_scores.append(heuristic_seed_score(feats))
+            valid_ids.append(iid)
+
+        if not feature_rows:
+            return {"scored": 0, "message": "No incidents with alerts found"}
+
+        df = pd.DataFrame(feature_rows)
+        model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2)
+        model.fit(df, seed_scores)
+        predictions = model.predict(df)
+
+        for iid, pred in zip(valid_ids, predictions):
+            cur.execute(
+                "UPDATE incidents SET priority_score = %s WHERE incident_id = %s",
+                (float(round(pred, 2)), iid),
+            )
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {"scored": len(valid_ids)}
+
+    except Exception as e:
+        return {"scored": 0, "error": str(e)}    
