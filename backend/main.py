@@ -2,13 +2,17 @@ import os
 import requests
 import psycopg2
 import psycopg2.extras
+from contextlib import closing
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 load_dotenv()
 import pandas as pd
 from xgboost import XGBRegressor
+import shap
+import numpy as np
+from xgboost import XGBClassifier
 
 WAZUH_INDEXER_URL = os.getenv("WAZUH_INDEXER_URL")
 WAZUH_USER = os.getenv("WAZUH_USER")
@@ -293,3 +297,727 @@ def score_incidents():
 
     except Exception as e:
         return {"scored": 0, "error": str(e)}    
+@app.post("/incidents/explain")
+def explain_incidents():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT incident_id FROM incidents")
+        incident_ids = [r[0] for r in cur.fetchall()]
+
+        feature_rows = []
+        valid_ids = []
+
+        for iid in incident_ids:
+            feats = compute_incident_features(cur, iid)
+            if feats is None:
+                continue
+            feature_rows.append(feats)
+            valid_ids.append(iid)
+
+        if not feature_rows:
+            return {"explained": 0, "message": "No incidents with alerts found"}
+
+        df = pd.DataFrame(feature_rows)
+        seed_scores = [heuristic_seed_score(f) for f in feature_rows]
+
+        model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2)
+        model.fit(df, seed_scores)
+
+        explainer = shap.TreeExplainer(model)
+        shap_values = explainer.shap_values(df)
+
+        cur.execute(
+            "DELETE FROM shap_explanations WHERE incident_id = ANY(%s)",
+            (valid_ids,),
+        )
+
+        explained_count = 0
+        for i, iid in enumerate(valid_ids):
+            for feature_name, value in zip(df.columns, shap_values[i]):
+                cur.execute(
+                    """
+                    INSERT INTO shap_explanations (incident_id, feature, contribution)
+                    VALUES (%s, %s, %s)
+                    """,
+                    (iid, feature_name, float(round(value, 3))),
+                )
+            explained_count += 1
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {"explained": explained_count}
+
+    except Exception as e:
+        return {"explained": 0, "error": str(e)}
+MITRE_RULES = [
+    {"pattern": "sudo", "technique_id": "T1548.003", "technique_name": "Sudo and Sudo Caching", "tactic": "Privilege Escalation", "confidence": 60, "min_occurrences": 1},
+    {"pattern": "session opened", "technique_id": "T1078", "technique_name": "Valid Accounts", "tactic": "Initial Access, Persistence", "confidence": 40, "min_occurrences": 2},
+    {"pattern": "authentication failure", "technique_id": "T1110", "technique_name": "Brute Force", "tactic": "Credential Access", "confidence": 80, "min_occurrences": 3},
+    {"pattern": "integrity checksum changed", "technique_id": "T1565.001", "technique_name": "Stored Data Manipulation", "tactic": "Impact", "confidence": 50, "min_occurrences": 1},
+    {"pattern": "rootkit", "technique_id": "T1014", "technique_name": "Rootkit", "tactic": "Defense Evasion", "confidence": 90, "min_occurrences": 1},
+    {"pattern": "scan", "technique_id": "T1046", "technique_name": "Network Service Discovery", "tactic": "Discovery", "confidence": 70, "min_occurrences": 1},
+]
+
+
+def get_incident_alert_texts(cur, incident_id):
+    cur.execute(
+        """
+        SELECT a.description, a.rule_id
+        FROM incident_alerts ia
+        JOIN alerts a ON ia.alert_id = a.alert_id
+        WHERE ia.incident_id = %s
+        """,
+        (incident_id,),
+    )
+    return cur.fetchall()
+
+
+@app.post("/incidents/map-mitre")
+def map_mitre():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT incident_id FROM incidents")
+        incident_ids = [r[0] for r in cur.fetchall()]
+
+        mapped_count = 0
+
+        for iid in incident_ids:
+            rows = get_incident_alert_texts(cur, iid)
+            descriptions = [d for d, _ in rows if d]
+
+            matched_techniques = {}
+
+            for rule in MITRE_RULES:
+                matching_descriptions = [
+                    d for d in descriptions if rule["pattern"] in d.lower()
+                ]
+
+                if len(matching_descriptions) < rule["min_occurrences"]:
+                    continue
+
+                tech_id = rule["technique_id"]
+                matched_techniques[tech_id] = {
+                    "technique_name": rule["technique_name"],
+                    "tactic": rule["tactic"],
+                    "confidence": rule["confidence"],
+                    "evidence": matching_descriptions[:3],
+                }
+
+            cur.execute("DELETE FROM mitre_mappings WHERE incident_id = %s", (iid,))
+
+            for tech_id, info in matched_techniques.items():
+                cur.execute(
+                    """
+                    INSERT INTO mitre_mappings (incident_id, technique_id, technique_name, tactic, confidence, evidence)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    """,
+                    (
+                        iid,
+                        tech_id,
+                        info["technique_name"],
+                        info["tactic"],
+                        info["confidence"],
+                        "; ".join(info["evidence"]),
+                    ),
+                )
+                mapped_count += 1
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {"mappings_created": mapped_count}
+
+    except Exception as e:
+        return {"mappings_created": 0, "error": str(e)}    
+OLLAMA_URL = "http://ollama:11434/api/generate"
+
+
+def get_incident_full_context(cur, incident_id):
+    cur.execute(
+        "SELECT incident_id, title, severity, priority_score, host, first_seen, last_seen FROM incidents WHERE incident_id = %s",
+        (incident_id,),
+    )
+    incident = cur.fetchone()
+    if not incident:
+        return None
+
+    cur.execute(
+        "SELECT feature, contribution FROM shap_explanations WHERE incident_id = %s ORDER BY contribution DESC LIMIT 3",
+        (incident_id,),
+    )
+    top_features = cur.fetchall()
+
+    cur.execute(
+        "SELECT technique_id, technique_name, tactic FROM mitre_mappings WHERE incident_id = %s",
+        (incident_id,),
+    )
+    techniques = cur.fetchall()
+
+    cur.execute(
+        """
+        SELECT a.description FROM incident_alerts ia
+        JOIN alerts a ON ia.alert_id = a.alert_id
+        WHERE ia.incident_id = %s LIMIT 5
+        """,
+        (incident_id,),
+    )
+    sample_alerts = [r[0] for r in cur.fetchall() if r[0]]
+
+    return {
+        "incident": incident,
+        "top_features": top_features,
+        "techniques": techniques,
+        "sample_alerts": sample_alerts,
+    }
+
+
+def build_prompt(context):
+    incident_id, title, severity, score, host, first_seen, last_seen = context["incident"]
+
+    feature_text = ", ".join([f"{f} (impact: {c:+.2f})" for f, c in context["top_features"]]) or "none notable"
+    technique_text = ", ".join([f"{tid} ({name})" for tid, name, tactic in context["techniques"]]) or "none identified"
+    alerts_text = "\n".join([f"- {a}" for a in context["sample_alerts"]]) or "No alert details available"
+
+    prompt = f"""You are a SOC assistant. Write a short, plain-English summary (3-4 sentences) of this security incident for an analyst. Be factual, do not invent details beyond what is given.
+
+Incident: {title}
+Severity: {severity}
+Priority Score: {score}
+Host: {host}
+Time range: {first_seen} to {last_seen}
+Top scoring factors: {feature_text}
+MITRE ATT&CK techniques: {technique_text}
+Sample alerts:
+{alerts_text}
+
+Write the summary now:"""
+    return prompt
+
+
+@app.post("/incidents/summarize")
+def summarize_incidents():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT incident_id FROM incidents")
+        incident_ids = [r[0] for r in cur.fetchall()]
+
+        summarized = 0
+
+        for iid in incident_ids:
+            context = get_incident_full_context(cur, iid)
+            if context is None:
+                continue
+
+            prompt = build_prompt(context)
+
+            response = requests.post(
+                OLLAMA_URL,
+                json={"model": "llama3", "prompt": prompt, "stream": False},
+                timeout=120,
+            )
+            response.raise_for_status()
+            summary_text = response.json().get("response", "").strip()
+
+            cur.execute(
+                "UPDATE incidents SET summary = %s WHERE incident_id = %s",
+                (summary_text, iid),
+            )
+            summarized += 1
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {"summarized": summarized}
+
+    except Exception as e:
+        return {"summarized": 0, "error": str(e)}    
+SEVERITY_CLASSES = ["Low", "Medium", "High", "Critical"]
+ALPHA = 0.10  # 90% marginal coverage target
+
+# Deliberately exclude max_severity / avg_severity — using them would leak
+# the label directly into the features, since the label IS derived from
+# max_severity. Only structural/behavioral features are used as inputs.
+CLASSIFICATION_FEATURES = ["alert_count", "distinct_rules", "distinct_ips", "time_span_seconds"]
+
+
+@app.post("/incidents/classify-conformal")
+def classify_conformal():
+    try:
+        conn = get_db_connection()
+        cur = conn.cursor()
+
+        cur.execute("SELECT incident_id FROM incidents")
+        incident_ids = [r[0] for r in cur.fetchall()]
+
+        feature_rows = []
+        valid_ids = []
+        labels = []
+
+        for iid in incident_ids:
+            feats = compute_incident_features(cur, iid)
+            if feats is None:
+                continue
+            feature_rows.append(feats)
+            valid_ids.append(iid)
+            labels.append(severity_label(feats["max_severity"]))  # ground truth from real Wazuh severity
+
+        n = len(feature_rows)
+        if n < 4:
+            return {"classified": 0, "message": f"Need at least 4 incidents for LOO calibration (current: {n})."}
+
+        full_df = pd.DataFrame(feature_rows)
+        df = full_df[CLASSIFICATION_FEATURES]  # leakage-free feature set
+
+        class_to_idx = {c: i for i, c in enumerate(SEVERITY_CLASSES)}
+        y_idx = np.array([class_to_idx[c] for c in labels])
+
+        nonconformity_scores = []
+        for i in range(n):
+            train_idx = [j for j in range(n) if j != i]
+
+            if len(np.unique(y_idx[train_idx])) < 2:
+                nonconformity_scores.append(0.5)
+                continue
+
+            loo_model = XGBClassifier(
+                n_estimators=30, max_depth=2, learning_rate=0.2,
+                objective="multi:softprob", num_class=len(SEVERITY_CLASSES),
+                eval_metric="mlogloss",
+            )
+            loo_model.fit(df.iloc[train_idx], y_idx[train_idx])
+            probs = loo_model.predict_proba(df.iloc[[i]])[0]
+            nonconformity_scores.append(1.0 - probs[y_idx[i]])
+
+        q_level = min(1.0, np.ceil((n + 1) * (1 - ALPHA)) / n)
+        q = float(np.quantile(nonconformity_scores, q_level))
+
+        final_model = XGBClassifier(
+            n_estimators=30, max_depth=2, learning_rate=0.2,
+            objective="multi:softprob", num_class=len(SEVERITY_CLASSES),
+            eval_metric="mlogloss",
+        )
+        final_model.fit(df, y_idx)
+        all_probs = final_model.predict_proba(df)
+
+        classified = 0
+        for i, iid in enumerate(valid_ids):
+            probs = all_probs[i]
+            pred_set = [SEVERITY_CLASSES[c] for c in range(len(SEVERITY_CLASSES)) if (1.0 - probs[c]) <= q]
+            if not pred_set:
+                pred_set = [SEVERITY_CLASSES[int(np.argmax(probs))]]
+            abstained = len(pred_set) > 1
+
+            confidence_scores = {
+                SEVERITY_CLASSES[c]: round(float(probs[c]), 3) for c in range(len(SEVERITY_CLASSES))
+            }
+
+            cur.execute(
+                """
+                UPDATE incidents
+                SET prediction_set = %s,
+                    ai_abstained = %s,
+                    ai_confidence_scores = %s,
+                    conformal_threshold = %s
+                WHERE incident_id = %s
+                """,
+                (
+                    ", ".join(pred_set),
+                    abstained,
+                    psycopg2.extras.Json(confidence_scores),
+                    round(q, 3),
+                    iid,
+                ),
+            )
+            classified += 1
+
+        conn.commit()
+        cur.close()
+        conn.close()
+
+        return {
+            "classified": classified,
+            "calibration_quantile": round(q, 3),
+            "method": "Leave-One-Out Conformal Prediction (marginal coverage)",
+            "features_used": CLASSIFICATION_FEATURES,
+            "sample_size": n,
+            "note": "Ground-truth label is real Wazuh-assigned severity. Severity-derived features were deliberately excluded from the input set to avoid label leakage.",
+        }
+
+    except Exception as e:
+        return {"classified": 0, "error": str(e)}    
+
+
+def _isoformat(value):
+    return value.isoformat() if value is not None else None
+
+
+def _severity_from_level(level):
+    if isinstance(level, str):
+        normalized = level.strip().lower()
+        if normalized in {"critical", "high", "medium", "low"}:
+            return normalized
+        try:
+            level = int(level)
+        except ValueError:
+            return "low"
+
+    if level is None:
+        return "low"
+    if level >= 15:
+        return "critical"
+    if level >= 12:
+        return "high"
+    if level >= 7:
+        return "medium"
+    return "low"
+
+
+def _frontend_status(status):
+    normalized = (status or "open").strip().lower().replace(" ", "_")
+    if normalized == "open":
+        return "new"
+    if normalized == "in_progress":
+        return "investigating"
+    if normalized in {"new", "triaged", "investigating", "escalated", "false_positive", "closed"}:
+        return normalized
+    return "new"
+
+
+def _check_http_component(url, name, auth=None):
+    if not url:
+        return {
+            "key": name,
+            "state": "disconnected",
+            "detail": "Not configured.",
+            "latency_ms": None,
+        }
+
+    started = datetime.now(timezone.utc)
+    try:
+        response = requests.get(url, auth=auth, verify=False, timeout=2)
+        response.raise_for_status()
+    except requests.RequestException as exc:
+        return {
+            "key": name,
+            "state": "disconnected",
+            "detail": f"{type(exc).__name__}: service did not respond successfully.",
+            "latency_ms": round((datetime.now(timezone.utc) - started).total_seconds() * 1000, 1),
+        }
+
+    return {
+        "key": name,
+        "state": "connected",
+        "detail": "Service is reachable.",
+        "latency_ms": round((datetime.now(timezone.utc) - started).total_seconds() * 1000, 1),
+    }
+
+
+@app.get("/api/health")
+def api_health():
+    components = [
+        {
+            "key": "fastapi",
+            "name": "SentinelIQ FastAPI",
+            "role": "Ingestion, correlation, triage orchestration",
+            "state": "connected",
+            "detail": "Health endpoint is responding.",
+            "latency_ms": 0,
+        },
+        {
+            "key": "xgboost",
+            "name": "XGBoost model",
+            "role": "Incident priority prediction",
+            "state": "loaded",
+            "detail": "Model library is loaded.",
+            "latency_ms": None,
+        },
+        {
+            "key": "shap",
+            "name": "SHAP explainer",
+            "role": "Explains the XGBoost prediction",
+            "state": "loaded",
+            "detail": "SHAP library is loaded.",
+            "latency_ms": None,
+        },
+    ]
+
+    started = datetime.now(timezone.utc)
+    try:
+        with closing(get_db_connection()) as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1")
+            cur.fetchone()
+        components.append({
+            "key": "postgres",
+            "name": "PostgreSQL",
+            "role": "Persists processed incidents and related data",
+            "state": "connected",
+            "detail": "Database is reachable.",
+            "latency_ms": round((datetime.now(timezone.utc) - started).total_seconds() * 1000, 1),
+        })
+    except psycopg2.Error as exc:
+        components.append({
+            "key": "postgres",
+            "name": "PostgreSQL",
+            "role": "Persists processed incidents and related data",
+            "state": "disconnected",
+            "detail": f"{type(exc).__name__}: database is unavailable.",
+            "latency_ms": round((datetime.now(timezone.utc) - started).total_seconds() * 1000, 1),
+        })
+
+    components.append(_check_http_component(
+        WAZUH_INDEXER_URL,
+        "wazuh",
+        auth=(WAZUH_USER, WAZUH_PASSWORD) if WAZUH_USER and WAZUH_PASSWORD else None,
+    ))
+    components.append(_check_http_component(
+        OLLAMA_URL.replace("/api/generate", "/api/tags"),
+        "ollama",
+    ))
+    components.append({
+        "key": "frontend",
+        "name": "React frontend",
+        "role": "SOC analyst interface",
+        "state": "online",
+        "detail": "Backend API is responding to the dashboard.",
+        "latency_ms": None,
+    })
+
+    degraded = any(component["state"] in {"disconnected", "unavailable"} for component in components)
+    return {
+        "status": "degraded" if degraded else "ok",
+        "environment": os.getenv("ENVIRONMENT", "LAB"),
+        "demo_mode": False,
+        "components": components,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/alerts")
+def api_list_alerts():
+    with closing(get_db_connection()) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT a.alert_id, a.timestamp, a.rule_id, a.severity, a.host,
+                   a.source_ip, a.destination_ip, a.description, a.raw_json,
+                   ia.incident_id
+            FROM alerts a
+            LEFT JOIN incident_alerts ia ON ia.alert_id = a.alert_id
+            ORDER BY a.timestamp DESC, a.alert_id DESC
+            """
+        )
+        rows = cur.fetchall()
+
+    alerts = []
+    for row in rows:
+        raw = row[8] or {}
+        data = raw.get("data") or {}
+        user = raw.get("user") or {}
+        alerts.append({
+            "id": str(row[0]),
+            "timestamp": _isoformat(row[1]),
+            "rule_id": str(row[2] or ""),
+            "rule_description": row[7] or "",
+            "rule_level": row[3] or 0,
+            "severity": _severity_from_level(row[3]),
+            "agent": row[4] or "unknown",
+            "host": row[4] or "unknown",
+            "source_ip": row[5],
+            "destination_ip": row[6],
+            "username": data.get("srcuser") or user.get("name"),
+            "event_type": raw.get("event_type") or (raw.get("event") or {}).get("type") or "unknown",
+            "correlation_status": "part_of_incident" if row[9] is not None else "uncorrelated",
+            "incident_id": str(row[9]) if row[9] is not None else None,
+            "raw": raw,
+        })
+    return alerts
+
+
+@app.get("/api/incidents")
+def api_list_incidents():
+    with closing(get_db_connection()) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT i.incident_id, i.title, i.severity, i.status, i.priority_score,
+                   i.first_seen, i.last_seen, i.host, i.source_ip,
+                   i.assigned_analyst, COUNT(DISTINCT ia.alert_id),
+                   COALESCE(
+                       ARRAY_AGG(DISTINCT m.technique_id)
+                           FILTER (WHERE m.technique_id IS NOT NULL),
+                       ARRAY[]::varchar[]
+                   )
+            FROM incidents i
+            LEFT JOIN incident_alerts ia ON ia.incident_id = i.incident_id
+            LEFT JOIN mitre_mappings m ON m.incident_id = i.incident_id
+            GROUP BY i.incident_id
+            ORDER BY i.priority_score DESC NULLS LAST, i.last_seen DESC NULLS LAST
+            """
+        )
+        rows = cur.fetchall()
+
+    return [
+        {
+            "id": str(row[0]),
+            "title": row[1],
+            "severity": _severity_from_level(row[2]),
+            "status": _frontend_status(row[3]),
+            "priority_score": float(row[4] or 0),
+            "ml_prediction": None,
+            "alert_count": row[10],
+            "first_seen": _isoformat(row[5]),
+            "last_seen": _isoformat(row[6]),
+            "host": row[7] or "unknown",
+            "source_ip": row[8],
+            "mitre_techniques": row[11],
+            "assigned_analyst": row[9],
+            "correlation_group": None,
+            "summary": None,
+            "notes": [],
+            "ai_abstained": None,
+            "prediction_set": None,
+        }
+        for row in rows
+    ]
+
+
+@app.get("/api/dashboard/metrics")
+def api_dashboard_metrics():
+    with closing(get_db_connection()) as conn, conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT
+                COUNT(*) FILTER (WHERE LOWER(severity) = 'critical'),
+                COUNT(*) FILTER (WHERE LOWER(severity) = 'high'),
+                COUNT(*) FILTER (WHERE LOWER(status) NOT IN ('closed', 'false_positive'))
+            FROM incidents
+            """
+        )
+        critical_incidents, high_incidents, open_incidents = cur.fetchone()
+
+        cur.execute(
+            "SELECT COUNT(*) FROM alerts WHERE timestamp >= CURRENT_DATE"
+        )
+        alerts_today = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT i.incident_id)
+            FROM incidents i
+            JOIN incident_alerts ia ON ia.incident_id = i.incident_id
+            """
+        )
+        correlated_incidents = cur.fetchone()[0]
+
+        cur.execute(
+            """
+            SELECT COUNT(DISTINCT a.alert_id) FILTER (WHERE ia.incident_id IS NOT NULL),
+                   COUNT(DISTINCT a.alert_id) FILTER (WHERE ia.incident_id IS NULL)
+            FROM alerts a
+            LEFT JOIN incident_alerts ia ON ia.alert_id = a.alert_id
+            """
+        )
+        correlated_alerts, uncorrelated_alerts = cur.fetchone()
+
+        cur.execute(
+            """
+            SELECT date_trunc('hour', timestamp), COUNT(*)
+            FROM alerts
+            WHERE timestamp >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+            GROUP BY 1
+            """
+        )
+        time_buckets = {
+            row[0]: {"bucket": row[0].strftime("%H:%M"), "alerts": row[1], "incidents": 0}
+            for row in cur.fetchall()
+        }
+
+        cur.execute(
+            """
+            SELECT date_trunc('hour', first_seen), COUNT(*)
+            FROM incidents
+            WHERE first_seen >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+            GROUP BY 1
+            """
+        )
+        for bucket, count in cur.fetchall():
+            time_buckets.setdefault(
+                bucket,
+                {"bucket": bucket.strftime("%H:%M"), "alerts": 0, "incidents": 0},
+            )["incidents"] = count
+
+        cur.execute(
+            """
+            SELECT LOWER(severity), COUNT(*)
+            FROM incidents
+            GROUP BY LOWER(severity)
+            """
+        )
+        severity_counts = dict(cur.fetchall())
+
+        cur.execute(
+            """
+            SELECT host, COUNT(*)
+            FROM alerts
+            WHERE host IS NOT NULL
+            GROUP BY host
+            ORDER BY COUNT(*) DESC
+            LIMIT 5
+            """
+        )
+        top_hosts = [{"host": host, "alerts": count} for host, count in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT source_ip, COUNT(*)
+            FROM alerts
+            WHERE source_ip IS NOT NULL
+            GROUP BY source_ip
+            ORDER BY COUNT(*) DESC
+            LIMIT 5
+            """
+        )
+        top_source_ips = [{"source_ip": source_ip, "alerts": count} for source_ip, count in cur.fetchall()]
+
+        cur.execute(
+            """
+            SELECT technique_id, technique_name, COUNT(*)
+            FROM mitre_mappings
+            GROUP BY technique_id, technique_name
+            ORDER BY COUNT(*) DESC
+            LIMIT 10
+            """
+        )
+        mitre_distribution = [
+            {"technique_id": technique_id, "name": name or technique_id, "count": count}
+            for technique_id, name, count in cur.fetchall()
+        ]
+
+    return {
+        "critical_incidents": critical_incidents,
+        "high_incidents": high_incidents,
+        "open_incidents": open_incidents,
+        "alerts_today": alerts_today,
+        "correlated_incidents": correlated_incidents,
+        "avg_triage_minutes": None,
+        "alerts_over_time": [time_buckets[key] for key in sorted(time_buckets)],
+        "incidents_by_severity": [
+            {"severity": severity, "count": severity_counts.get(severity, 0)}
+            for severity in ("critical", "high", "medium", "low")
+        ],
+        "correlation_ratio": {
+            "correlated": correlated_alerts or 0,
+            "uncorrelated": uncorrelated_alerts or 0,
+        },
+        "top_hosts": top_hosts,
+        "top_source_ips": top_source_ips,
+        "mitre_distribution": mitre_distribution,
+    }

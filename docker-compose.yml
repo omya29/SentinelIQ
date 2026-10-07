@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   postgres:
     image: postgres:16
@@ -16,6 +14,8 @@ services:
   backend:
     build: ./backend
     container_name: sentineliq-backend
+    env_file:
+      - ./backend/.env
     environment:
       DATABASE_URL: postgresql://sentineliq:sentineliq_dev@postgres:5432/sentineliq
     ports:
@@ -24,6 +24,19 @@ services:
       - postgres
     volumes:
       - ./backend:/app
+
+  frontend:
+    build: ./frontend
+    container_name: sentineliq-frontend
+    ports:
+      - "8080:8080"
+    depends_on:
+      - backend
+    environment:
+      - VITE_SENTINELIQ_API_URL=http://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
 
   ollama:
     image: ollama/ollama
