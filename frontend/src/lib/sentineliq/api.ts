@@ -47,10 +47,11 @@ export interface Result<T> {
 export type Mode = "demo" | "live";
 
 const REQUEST_TIMEOUT_MS = 6000;
+const SUMMARY_TIMEOUT_MS = 65_000;
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, timeoutMs: number = REQUEST_TIMEOUT_MS): Promise<T> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${API_BASE_URL}${path}`, {
       ...init,
@@ -68,10 +69,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
  * Attempts the live backend when mode is "live"; falls back to demo data with an
  * explicit error message so the UI can show that the backend is not connected.
  */
-async function withFallback<T>(mode: Mode, path: string, demo: () => T, init?: RequestInit): Promise<Result<T>> {
+async function withFallback<T>(
+  mode: Mode,
+  path: string,
+  demo: () => T,
+  init?: RequestInit,
+  timeoutMs?: number,
+): Promise<Result<T>> {
   if (mode === "demo") return { data: demo(), source: "demo" };
   try {
-    const data = await request<T>(path, init);
+    const data = await request<T>(path, init, timeoutMs);
     return { data, source: "live" };
   } catch (err) {
     const message = err instanceof Error ? err.message : "Request failed";
@@ -246,6 +253,7 @@ export const regenerateSummary = (mode: Mode, id: string) =>
     `/api/incidents/${id}/summary`,
     () => findDemoIncident(id),
     { method: "POST" },
+    SUMMARY_TIMEOUT_MS,
   );
 
 /** Endpoint inventory shown on the System Status page. */

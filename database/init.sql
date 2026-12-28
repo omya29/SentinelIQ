@@ -39,7 +39,8 @@ CREATE TABLE incidents (
 CREATE TABLE incident_alerts (
     incident_id INTEGER REFERENCES incidents(incident_id) ON DELETE CASCADE,
     alert_id INTEGER REFERENCES alerts(alert_id) ON DELETE CASCADE,
-    PRIMARY KEY (incident_id, alert_id)
+    PRIMARY KEY (incident_id, alert_id),
+    CONSTRAINT incident_alerts_alert_id_unique UNIQUE (alert_id)
 );
 
 -- MITRE ATT&CK technique mappings per incident
@@ -89,3 +90,4 @@ CREATE INDEX idx_incidents_priority ON incidents(priority_score);
 -- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS conformal_model VARCHAR(100);
 -- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS conformal_alpha NUMERIC(4,2);
 -- CREATE INDEX IF NOT EXISTS idx_alerts_host_timestamp ON alerts(host, timestamp);
+-- ALTER TABLE incident_alerts ADD CONSTRAINT incident_alerts_alert_id_unique UNIQUE (alert_id);

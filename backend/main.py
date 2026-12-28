@@ -1,8 +1,9 @@
 import os
+import threading
 import requests
 import psycopg2
 import psycopg2.extras
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +34,40 @@ API_KEY = os.getenv("API_KEY")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://ollama:11434/api/generate")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "60"))
+SYNC_INTERVAL_SECONDS = int(os.getenv("SYNC_INTERVAL_SECONDS", "60"))
+_sync_lock = threading.Lock()
+_stop_sync_event = threading.Event()
+
+
+def _background_sync_loop():
+    if _stop_sync_event.wait(5):
+        return
+    while not _stop_sync_event.is_set():
+        if WAZUH_INDEXER_URL and WAZUH_USER and WAZUH_PASSWORD:
+            if _sync_lock.acquire(blocking=False):
+                try:
+                    sync_wazuh_to_sentineliq(locked=True)
+                except Exception as exc:
+                    print(f"[background-sync] error: {exc}", flush=True)
+                finally:
+                    _sync_lock.release()
+        if _stop_sync_event.wait(SYNC_INTERVAL_SECONDS):
+            break
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    _stop_sync_event.clear()
+    sync_thread = None
+    if WAZUH_INDEXER_URL and WAZUH_USER and WAZUH_PASSWORD and SYNC_INTERVAL_SECONDS > 0:
+        sync_thread = threading.Thread(target=_background_sync_loop, name="sentineliq-sync", daemon=True)
+        sync_thread.start()
+    try:
+        yield
+    finally:
+        _stop_sync_event.set()
+        if sync_thread is not None:
+            sync_thread.join(timeout=5)
 
 
 def get_wazuh_verify():
@@ -42,7 +77,7 @@ def get_wazuh_verify():
     return os.getenv("WAZUH_VERIFY_TLS", "false").lower() in ("true", "1", "yes")
 
 
-app = FastAPI(title="SentinelIQ API")
+app = FastAPI(title="SentinelIQ API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -248,6 +283,8 @@ def _correlate_alerts_internal():
         incidents_created = 0
         incidents_updated = 0
         alerts_linked = 0
+        created_ids = []
+        updated_ids = []
 
         for g in groups:
             if not g:
@@ -312,6 +349,7 @@ def _correlate_alerts_internal():
                     (new_title, new_severity, all_first, all_last, target_incident_id),
                 )
                 incidents_updated += 1
+                updated_ids.append(target_incident_id)
 
             else:
                 # Create a new incident
@@ -329,6 +367,7 @@ def _correlate_alerts_internal():
                 )
                 new_iid = cur.fetchone()[0]
                 incidents_created += 1
+                created_ids.append(new_iid)
 
                 for r in g:
                     cur.execute(
@@ -345,24 +384,42 @@ def _correlate_alerts_internal():
             "incidents_created": incidents_created,
             "incidents_updated": incidents_updated,
             "alerts_linked": alerts_linked,
+            "created_ids": created_ids,
+            "updated_ids": updated_ids,
         }
 
     except Exception as e:
-        return {"incidents_created": 0, "error": str(e)}
+        return {"incidents_created": 0, "incidents_updated": 0, "created_ids": [], "updated_ids": [], "error": str(e)}
 
 
 @app.post("/incidents/correlate")
 def correlate_alerts():
-    return _correlate_alerts_internal()
+    with _sync_lock:
+        return _correlate_alerts_internal()
 
 
-def sync_wazuh_to_sentineliq():
+def sync_wazuh_to_sentineliq(locked: bool = False):
+    if not locked:
+        with _sync_lock:
+            return sync_wazuh_to_sentineliq(locked=True)
+
     ingest_result = _ingest_wazuh_alerts()
     correlate_result = _correlate_alerts_internal()
-    return {
+    changed_ids = sorted(set(
+        (correlate_result.get("created_ids") or [])
+        + (correlate_result.get("updated_ids") or [])
+    ))
+
+    result = {
         "ingest": ingest_result,
         "correlation": correlate_result,
     }
+    if changed_ids:
+        result["scoring"] = _score_incidents_internal(force=False, target_ids=changed_ids)
+        result["explanations"] = _explain_incidents_internal(force=False, target_ids=changed_ids)
+        result["mitre"] = _map_mitre_internal(force=False, target_ids=changed_ids)
+        result["conformal"] = _classify_conformal_internal(force=False)
+    return result
 
 
 @app.post("/api/sync")
@@ -408,105 +465,165 @@ def compute_incident_features(cur, incident_id):
 
 
 
-@app.post("/incidents/score")
-def score_incidents():
+def compute_all_incident_features(cur, incident_ids=None):
+    if incident_ids is not None and len(incident_ids) == 0:
+        return {}
+
+    where_sql = "WHERE ia.incident_id = ANY(%s)" if incident_ids is not None else ""
+    params = (list(incident_ids),) if incident_ids is not None else ()
+    cur.execute(
+        f"""
+        SELECT ia.incident_id,
+               COUNT(a.alert_id) AS alert_count,
+               COALESCE(MAX(a.severity), 0) AS max_severity,
+               COALESCE(AVG(a.severity), 0) AS avg_severity,
+               COUNT(DISTINCT a.rule_id) AS distinct_rules,
+               COUNT(DISTINCT a.source_ip) AS distinct_ips,
+               COALESCE(EXTRACT(EPOCH FROM (MAX(a.timestamp) - MIN(a.timestamp))), 0) AS time_span_seconds
+        FROM incident_alerts ia
+        JOIN alerts a ON ia.alert_id = a.alert_id
+        {where_sql}
+        GROUP BY ia.incident_id
+        ORDER BY ia.incident_id
+        """,
+        params,
+    )
+    features_by_id = {}
+    for iid, alert_count, max_sev, avg_sev, distinct_rules, distinct_ips, time_span in cur.fetchall():
+        features_by_id[iid] = {
+            "alert_count": int(alert_count),
+            "max_severity": int(max_sev),
+            "avg_severity": float(avg_sev),
+            "distinct_rules": int(distinct_rules),
+            "distinct_ips": int(distinct_ips),
+            "time_span_seconds": float(time_span),
+        }
+    return features_by_id
+
+
+def _score_incidents_internal(force: bool = False, target_ids=None):
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
+        with closing(get_db_connection()) as conn, conn.cursor() as cur:
+            if force:
+                cur.execute("SELECT incident_id FROM incidents ORDER BY incident_id")
+                to_score = [r[0] for r in cur.fetchall()]
+            else:
+                cur.execute("SELECT incident_id FROM incidents WHERE priority_score IS NULL ORDER BY incident_id")
+                missing_ids = [r[0] for r in cur.fetchall()]
+                to_score = sorted(set(missing_ids) | set(target_ids or []))
 
-        cur.execute("SELECT incident_id FROM incidents")
-        incident_ids = [r[0] for r in cur.fetchall()]
+            if not to_score:
+                return {"scored": 0, "message": "All incidents already scored"}
 
-        feature_rows = []
-        seed_scores = []
-        valid_ids = []
+            features_by_id = compute_all_incident_features(cur)
+            if not features_by_id:
+                return {"scored": 0, "message": "No incidents with alerts found"}
 
-        for iid in incident_ids:
-            feats = compute_incident_features(cur, iid)
-            if feats is None:
-                continue
-            feature_rows.append(feats)
-            seed_scores.append(heuristic_seed_score(feats))
-            valid_ids.append(iid)
+            valid_ids = sorted(features_by_id.keys())
+            feature_rows = [features_by_id[iid] for iid in valid_ids]
+            seed_scores = [heuristic_seed_score(f) for f in feature_rows]
 
-        if not feature_rows:
-            return {"scored": 0, "message": "No incidents with alerts found"}
+            df = pd.DataFrame(feature_rows)
+            model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2, random_state=42)
+            model.fit(df, seed_scores)
+            predictions = model.predict(df)
 
-        df = pd.DataFrame(feature_rows)
-        model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2)
-        model.fit(df, seed_scores)
-        predictions = model.predict(df)
+            target_set = set(to_score)
+            scored = 0
+            for iid, pred in zip(valid_ids, predictions):
+                if iid not in target_set:
+                    continue
+                cur.execute(
+                    "UPDATE incidents SET priority_score = %s WHERE incident_id = %s",
+                    (float(round(pred, 2)), iid),
+                )
+                scored += 1
 
-        for iid, pred in zip(valid_ids, predictions):
-            cur.execute(
-                "UPDATE incidents SET priority_score = %s WHERE incident_id = %s",
-                (float(round(pred, 2)), iid),
-            )
+            conn.commit()
 
-        conn.commit()
-        cur.close()
-        conn.close()
-
-        return {"scored": len(valid_ids)}
+        return {"scored": scored, "force": force}
 
     except Exception as e:
-        return {"scored": 0, "error": str(e)}    
-@app.post("/incidents/explain")
-def explain_incidents():
+        return {"scored": 0, "error": str(e)}
+
+
+@app.post("/incidents/score")
+def score_incidents(force: bool = False):
+    return _score_incidents_internal(force=force)
+
+
+def _explain_incidents_internal(force: bool = False, target_ids=None):
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-
-        cur.execute("SELECT incident_id FROM incidents")
-        incident_ids = [r[0] for r in cur.fetchall()]
-
-        feature_rows = []
-        valid_ids = []
-
-        for iid in incident_ids:
-            feats = compute_incident_features(cur, iid)
-            if feats is None:
-                continue
-            feature_rows.append(feats)
-            valid_ids.append(iid)
-
-        if not feature_rows:
-            return {"explained": 0, "message": "No incidents with alerts found"}
-
-        df = pd.DataFrame(feature_rows)
-        seed_scores = [heuristic_seed_score(f) for f in feature_rows]
-
-        model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2)
-        model.fit(df, seed_scores)
-
-        explainer = shap.TreeExplainer(model)
-        shap_values = explainer.shap_values(df)
-
-        cur.execute(
-            "DELETE FROM shap_explanations WHERE incident_id = ANY(%s)",
-            (valid_ids,),
-        )
-
-        explained_count = 0
-        for i, iid in enumerate(valid_ids):
-            for feature_name, value in zip(df.columns, shap_values[i]):
+        with closing(get_db_connection()) as conn, conn.cursor() as cur:
+            if force:
+                cur.execute("SELECT incident_id FROM incidents ORDER BY incident_id")
+                to_explain = [r[0] for r in cur.fetchall()]
+            else:
                 cur.execute(
                     """
-                    INSERT INTO shap_explanations (incident_id, feature, contribution)
-                    VALUES (%s, %s, %s)
-                    """,
-                    (iid, feature_name, float(round(value, 3))),
+                    SELECT i.incident_id
+                    FROM incidents i
+                    LEFT JOIN shap_explanations s ON s.incident_id = i.incident_id
+                    WHERE s.incident_id IS NULL
+                    ORDER BY i.incident_id
+                    """
                 )
-            explained_count += 1
+                missing_ids = [r[0] for r in cur.fetchall()]
+                to_explain = sorted(set(missing_ids) | set(target_ids or []))
 
-        conn.commit()
-        cur.close()
-        conn.close()
+            if not to_explain:
+                return {"explained": 0, "message": "All incidents already explained"}
 
-        return {"explained": explained_count}
+            features_by_id = compute_all_incident_features(cur)
+            if not features_by_id:
+                return {"explained": 0, "message": "No incidents with alerts found"}
+
+            valid_ids = sorted(features_by_id.keys())
+            feature_rows = [features_by_id[iid] for iid in valid_ids]
+            df = pd.DataFrame(feature_rows)
+            seed_scores = [heuristic_seed_score(f) for f in feature_rows]
+
+            model = XGBRegressor(n_estimators=50, max_depth=3, learning_rate=0.2, random_state=42)
+            model.fit(df, seed_scores)
+
+            target_set = set(to_explain)
+            target_indices = [i for i, iid in enumerate(valid_ids) if iid in target_set]
+            if not target_indices:
+                return {"explained": 0, "message": "No target incidents with alerts found"}
+
+            target_valid_ids = [valid_ids[i] for i in target_indices]
+            target_df = df.iloc[target_indices]
+
+            explainer = shap.TreeExplainer(model)
+            shap_values = explainer.shap_values(target_df)
+
+            cur.execute(
+                "DELETE FROM shap_explanations WHERE incident_id = ANY(%s)",
+                (target_valid_ids,),
+            )
+
+            insert_rows = []
+            for i, iid in enumerate(target_valid_ids):
+                for feature_name, value in zip(df.columns, shap_values[i]):
+                    insert_rows.append((iid, feature_name, float(round(value, 3))))
+
+            psycopg2.extras.execute_values(
+                cur,
+                "INSERT INTO shap_explanations (incident_id, feature, contribution) VALUES %s",
+                insert_rows,
+            )
+
+            conn.commit()
+
+        return {"explained": len(target_valid_ids), "force": force}
 
     except Exception as e:
         return {"explained": 0, "error": str(e)}
+
+
+@app.post("/incidents/explain")
+def explain_incidents(force: bool = False):
+    return _explain_incidents_internal(force=force)
 def get_incident_alert_texts(cur, incident_id):
     cur.execute(
         """
@@ -520,50 +637,78 @@ def get_incident_alert_texts(cur, incident_id):
     return cur.fetchall()
 
 
-@app.post("/incidents/map-mitre")
-def map_mitre():
+def _map_mitre_internal(force: bool = False, target_ids=None):
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-
-        cur.execute("SELECT incident_id FROM incidents")
-        incident_ids = [r[0] for r in cur.fetchall()]
-
-        mapped_count = 0
-
-        for iid in incident_ids:
-            rows = get_incident_alert_texts(cur, iid)
-            descriptions = [d for d, _ in rows if d]
-
-            matched_techniques = match_mitre(descriptions)
-
-            cur.execute("DELETE FROM mitre_mappings WHERE incident_id = %s", (iid,))
-
-            for tech_id, info in matched_techniques.items():
+        with closing(get_db_connection()) as conn, conn.cursor() as cur:
+            if force:
+                cur.execute("SELECT incident_id FROM incidents ORDER BY incident_id")
+                to_map = [r[0] for r in cur.fetchall()]
+            elif target_ids is not None:
+                to_map = sorted(set(target_ids))
+            else:
                 cur.execute(
                     """
-                    INSERT INTO mitre_mappings (incident_id, technique_id, technique_name, tactic, confidence, evidence)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    (
+                    SELECT i.incident_id
+                    FROM incidents i
+                    LEFT JOIN mitre_mappings m ON m.incident_id = i.incident_id
+                    WHERE m.incident_id IS NULL
+                    ORDER BY i.incident_id
+                    """
+                )
+                to_map = [r[0] for r in cur.fetchall()]
+
+            if not to_map:
+                return {"mappings_created": 0, "message": "All incidents already checked"}
+
+            cur.execute(
+                """
+                SELECT ia.incident_id, a.description
+                FROM incident_alerts ia
+                JOIN alerts a ON ia.alert_id = a.alert_id
+                WHERE ia.incident_id = ANY(%s) AND a.description IS NOT NULL
+                """,
+                (to_map,),
+            )
+            descriptions_by_id = {}
+            for iid, desc in cur.fetchall():
+                descriptions_by_id.setdefault(iid, []).append(desc)
+
+            cur.execute("DELETE FROM mitre_mappings WHERE incident_id = ANY(%s)", (to_map,))
+
+            insert_rows = []
+            for iid in to_map:
+                matched_techniques = match_mitre(descriptions_by_id.get(iid, []))
+                for tech_id, info in matched_techniques.items():
+                    insert_rows.append((
                         iid,
                         tech_id,
                         info["technique_name"],
                         info["tactic"],
                         info["confidence"],
                         "; ".join(info["evidence"]),
-                    ),
+                    ))
+
+            if insert_rows:
+                psycopg2.extras.execute_values(
+                    cur,
+                    """
+                    INSERT INTO mitre_mappings (incident_id, technique_id, technique_name, tactic, confidence, evidence)
+                    VALUES %s
+                    """,
+                    insert_rows,
                 )
-                mapped_count += 1
 
-        conn.commit()
-        cur.close()
-        conn.close()
+            conn.commit()
 
-        return {"mappings_created": mapped_count}
+        return {"mappings_created": len(insert_rows), "incidents_checked": len(to_map), "force": force}
 
     except Exception as e:
         return {"mappings_created": 0, "error": str(e)}
+
+
+@app.post("/incidents/map-mitre")
+def map_mitre(force: bool = False):
+    return _map_mitre_internal(force=force)
 
 
 def get_incident_full_context(cur, incident_id):
@@ -687,139 +832,177 @@ ALPHA = 0.10  # 90% marginal coverage target
 CLASSIFICATION_FEATURES = ["alert_count", "distinct_rules", "distinct_ips", "time_span_seconds"]
 
 
-@app.post("/incidents/classify-conformal")
-def classify_conformal():
+def _classify_conformal_internal(force: bool = False):
     try:
-        conn = get_db_connection()
-        cur = conn.cursor()
-
-        cur.execute("SELECT incident_id FROM incidents")
-        incident_ids = [r[0] for r in cur.fetchall()]
-
-        feature_rows = []
-        valid_ids = []
-        labels = []
-
-        for iid in incident_ids:
-            feats = compute_incident_features(cur, iid)
-            if feats is None:
-                continue
-            feature_rows.append(feats)
-            valid_ids.append(iid)
-            labels.append(severity_label(feats["max_severity"]))
-
-        n = len(feature_rows)
-        if n < 12:
-            cur.close()
-            conn.close()
-            return {
-                "classified": 0,
-                "message": f"Need at least 12 incidents for LOO conformal calibration (current: {n}).",
-            }
-
-        unique_classes = set(labels)
-        if len(unique_classes) < 2:
-            cur.close()
-            conn.close()
-            return {
-                "classified": 0,
-                "message": f"Need at least 2 distinct severity classes to calibrate classifier (found only: {list(unique_classes)}).",
-            }
-
-        full_df = pd.DataFrame(feature_rows)
-        df = full_df[CLASSIFICATION_FEATURES]  # leakage-free features only
-
-        class_to_idx = {c: i for i, c in enumerate(SEVERITY_CLASSES)}
-        y_idx = np.array([class_to_idx[c] for c in labels])
-
-        # Leave-One-Out (LOO) class probabilities for EVERY incident
-        p_loo = np.zeros((n, len(SEVERITY_CLASSES)))
-
-        for i in range(n):
-            train_idx = [j for j in range(n) if j != i]
-            y_train = y_idx[train_idx]
-            X_train = df.iloc[train_idx]
-
-            if len(np.unique(y_train)) < 2:
-                p_loo[i] = np.ones(len(SEVERITY_CLASSES)) / len(SEVERITY_CLASSES)
-                continue
-
-            loo_model = XGBClassifier(
-                n_estimators=30,
-                max_depth=2,
-                learning_rate=0.2,
-                objective="multi:softprob",
-                num_class=len(SEVERITY_CLASSES),
-                eval_metric="mlogloss",
-                random_state=42,
-            )
-            loo_model.fit(X_train, y_train)
-            probs = loo_model.predict_proba(df.iloc[[i]])[0]
-            p_loo[i] = probs
-
-        # Nonconformity score for incident i = 1 - p_loo[i][true_label_i]
-        nonconformity_scores = np.array([1.0 - p_loo[i, y_idx[i]] for i in range(n)])
-
-        # q = quantile of the scores at level ceil((n+1)(1-alpha))/n with method="higher"
-        q_level = min(1.0, np.ceil((n + 1) * (1 - ALPHA)) / n)
-        q = float(np.quantile(nonconformity_scores, q_level, method="higher"))
-
-        # Prediction set for incident i = all classes c with 1 - p_loo[i][c] <= q
-        # Abstain when the set size is not exactly 1
-        classified = 0
-        abstained_count = 0
-
-        for i, iid in enumerate(valid_ids):
-            probs = p_loo[i]
-            pred_set_indices = [c for c in range(len(SEVERITY_CLASSES)) if (1.0 - probs[c]) <= q]
-            if not pred_set_indices:
-                pred_set_indices = [int(np.argmax(probs))]
-
-            pred_set = [SEVERITY_CLASSES[c] for c in pred_set_indices]
-
-            # Abstain when the set size is not exactly 1
-            abstained = (len(pred_set) != 1)
-            if abstained:
-                abstained_count += 1
-
-            confidence_scores = {
-                SEVERITY_CLASSES[c]: round(float(probs[c]), 3) for c in range(len(SEVERITY_CLASSES))
-            }
+        with closing(get_db_connection()) as conn, conn.cursor() as cur:
+            features_by_id = compute_all_incident_features(cur)
+            if not features_by_id:
+                return {"classified": 0, "message": "No incidents with alerts found."}
 
             cur.execute(
                 """
-                UPDATE incidents
-                SET prediction_set = %s,
-                    ai_abstained = %s,
-                    ai_confidence_scores = %s,
-                    conformal_threshold = %s
-                WHERE incident_id = %s
-                """,
-                (
-                    ", ".join(pred_set),
-                    abstained,
-                    psycopg2.extras.Json(confidence_scores),
-                    round(q, 3),
-                    iid,
-                ),
+                SELECT incident_id, prediction_set, ai_confidence_scores, conformal_threshold
+                FROM incidents
+                ORDER BY incident_id
+                """
             )
-            classified += 1
+            state_by_id = {
+                iid: (pred_set, conf_scores, threshold)
+                for iid, pred_set, conf_scores, threshold in cur.fetchall()
+            }
 
-        conn.commit()
-        cur.close()
-        conn.close()
+            valid_ids = sorted(features_by_id.keys())
+            feature_rows = [features_by_id[iid] for iid in valid_ids]
+            labels = [severity_label(feats["max_severity"]) for feats in feature_rows]
+
+            n = len(valid_ids)
+            if n < 12:
+                return {
+                    "classified": 0,
+                    "message": f"Need at least 12 incidents for LOO conformal calibration (current: {n}).",
+                }
+
+            unique_classes = set(labels)
+            if len(unique_classes) < 2:
+                return {
+                    "classified": 0,
+                    "message": f"Need at least 2 distinct severity classes to calibrate classifier (found only: {list(unique_classes)}).",
+                }
+
+            full_df = pd.DataFrame(feature_rows)
+            df = full_df[CLASSIFICATION_FEATURES]  # leakage-free features only
+            class_to_idx = {c: i for i, c in enumerate(SEVERITY_CLASSES)}
+            y_idx = np.array([class_to_idx[c] for c in labels])
+
+            unclassified_indices = [
+                i for i, iid in enumerate(valid_ids)
+                if force or state_by_id.get(iid, (None, None, None))[0] is None
+            ]
+            if not unclassified_indices:
+                return {
+                    "classified": 0,
+                    "abstained": 0,
+                    "method": "incremental (skipped — all incidents classified)",
+                    "message": "All incidents already have prediction sets.",
+                }
+
+            settled_indices = [
+                i for i, iid in enumerate(valid_ids)
+                if (
+                    state_by_id.get(iid, (None, None, None))[0] is not None
+                    and isinstance(state_by_id.get(iid, (None, None, None))[1], dict)
+                    and state_by_id.get(iid, (None, None, None))[2] is not None
+                )
+            ]
+            settled_classes = {labels[i] for i in settled_indices}
+
+            if not force and len(settled_indices) >= 12 and len(settled_classes) >= 2:
+                # Incremental out-of-sample mode: 1 model fit on settled incidents instead of O(n^2) LOO.
+                nonconformity_scores = np.array([
+                    1.0 - float(state_by_id[valid_ids[i]][1].get(labels[i], 0.0))
+                    for i in settled_indices
+                ])
+                n_cal = len(settled_indices)
+                q_level = min(1.0, np.ceil((n_cal + 1) * (1 - ALPHA)) / n_cal)
+                q = float(np.quantile(nonconformity_scores, q_level, method="higher"))
+
+                model = XGBClassifier(
+                    n_estimators=30,
+                    max_depth=2,
+                    learning_rate=0.2,
+                    objective="multi:softprob",
+                    num_class=len(SEVERITY_CLASSES),
+                    eval_metric="mlogloss",
+                    random_state=42,
+                )
+                model.fit(df.iloc[settled_indices], y_idx[settled_indices])
+                probs_new = model.predict_proba(df.iloc[unclassified_indices])
+
+                target_pairs = [
+                    (valid_ids[idx], probs_new[pos])
+                    for pos, idx in enumerate(unclassified_indices)
+                ]
+                method = "incremental (out-of-sample vs settled calibration set)"
+            else:
+                # Full Leave-One-Out (LOO) calibration across all incidents.
+                p_loo = np.zeros((n, len(SEVERITY_CLASSES)))
+                for i in range(n):
+                    train_idx = [j for j in range(n) if j != i]
+                    y_train = y_idx[train_idx]
+                    if len(np.unique(y_train)) < 2:
+                        p_loo[i] = np.ones(len(SEVERITY_CLASSES)) / len(SEVERITY_CLASSES)
+                        continue
+                    loo_model = XGBClassifier(
+                        n_estimators=30,
+                        max_depth=2,
+                        learning_rate=0.2,
+                        objective="multi:softprob",
+                        num_class=len(SEVERITY_CLASSES),
+                        eval_metric="mlogloss",
+                        random_state=42,
+                    )
+                    loo_model.fit(df.iloc[train_idx], y_train)
+                    p_loo[i] = loo_model.predict_proba(df.iloc[[i]])[0]
+
+                nonconformity_scores = np.array([1.0 - p_loo[i, y_idx[i]] for i in range(n)])
+                q_level = min(1.0, np.ceil((n + 1) * (1 - ALPHA)) / n)
+                q = float(np.quantile(nonconformity_scores, q_level, method="higher"))
+
+                target_pairs = [(valid_ids[i], p_loo[i]) for i in range(n)]
+                method = "leave-one-out (out-of-sample)"
+
+            classified = 0
+            abstained_count = 0
+            for iid, probs in target_pairs:
+                pred_set_indices = [c for c in range(len(SEVERITY_CLASSES)) if (1.0 - probs[c]) <= q]
+                if not pred_set_indices:
+                    pred_set_indices = [int(np.argmax(probs))]
+                pred_set = [SEVERITY_CLASSES[c] for c in pred_set_indices]
+                abstained = len(pred_set) != 1
+                if abstained:
+                    abstained_count += 1
+                confidence_scores = {
+                    SEVERITY_CLASSES[c]: round(float(probs[c]), 3)
+                    for c in range(len(SEVERITY_CLASSES))
+                }
+                cur.execute(
+                    """
+                    UPDATE incidents
+                    SET prediction_set = %s,
+                        ai_abstained = %s,
+                        ai_confidence_scores = %s,
+                        conformal_threshold = %s
+                    WHERE incident_id = %s
+                    """,
+                    (
+                        ", ".join(pred_set),
+                        abstained,
+                        psycopg2.extras.Json(confidence_scores),
+                        round(q, 3),
+                        iid,
+                    ),
+                )
+                classified += 1
+
+            conn.commit()
 
         return {
             "classified": classified,
             "abstained": abstained_count,
             "conformal_threshold": round(q, 3),
             "alpha": ALPHA,
-            "method": "leave-one-out (out-of-sample)",
-            "message": "LOO conformal classification complete. Re-run complete with valid out-of-sample prediction sets.",
+            "method": method,
+            "force": force,
+            "message": "Conformal classification complete.",
         }
 
     except Exception as e:
-        return {"classified": 0, "error": str(e)}    
+        return {"classified": 0, "error": str(e)}
+
+
+@app.post("/incidents/classify-conformal")
+def classify_conformal(force: bool = False):
+    return _classify_conformal_internal(force=force)
 
 
 def _isoformat(value):
@@ -979,19 +1162,8 @@ def api_health():
     }
 
 
-def _maybe_sync_live_data():
-    if not (WAZUH_INDEXER_URL and WAZUH_USER and WAZUH_PASSWORD):
-        return
-    try:
-        _ingest_wazuh_alerts()
-        _correlate_alerts_internal()
-    except Exception:
-        pass
-
-
 @app.get("/api/alerts")
 def api_list_alerts(range: Optional[str] = None, time_range: Optional[str] = None):
-    _maybe_sync_live_data()
     window = range or time_range
     where_sql = ""
     if window == "24h":
@@ -1043,7 +1215,6 @@ def api_list_alerts(range: Optional[str] = None, time_range: Optional[str] = Non
 
 @app.get("/api/incidents")
 def api_list_incidents():
-    _maybe_sync_live_data()
     with closing(get_db_connection()) as conn, conn.cursor() as cur:
         cur.execute(
             """
