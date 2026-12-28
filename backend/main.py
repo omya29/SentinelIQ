@@ -823,7 +823,11 @@ def classify_conformal():
 
 
 def _isoformat(value):
-    return value.isoformat() if value is not None else None
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.isoformat()
 
 
 def _severity_from_level(level):

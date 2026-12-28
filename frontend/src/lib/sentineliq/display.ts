@@ -71,12 +71,17 @@ export const componentStateMeta: Record<ComponentState, { label: string; dot: st
 
 export function formatTime(iso: string) {
   const d = new Date(iso);
-  return d.toISOString().slice(11, 19);
+  return d.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
 }
 
 export function formatDateTime(iso: string) {
   const d = new Date(iso);
-  return `${d.toISOString().slice(0, 10)} ${d.toISOString().slice(11, 19)}Z`;
+  return d.toLocaleString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+    hour12: false,
+  });
 }
 
 export function formatDuration(fromIso: string, toIso: string) {
