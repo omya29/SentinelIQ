@@ -130,11 +130,15 @@ export interface CorrelationGroup {
   chain: { stage: string; event_type: string; alert_ids: string[]; at: string }[];
 }
 
+export type TimeRange = "24h" | "7d" | "30d";
+
 export interface DashboardMetrics {
+  time_range?: TimeRange;
   critical_incidents: number;
   high_incidents: number;
   open_incidents: number;
   alerts_today: number;
+  alerts_in_range?: number;
   correlated_incidents: number;
   avg_triage_minutes: number | null;
   alerts_over_time: { bucket: string; alerts: number; incidents: number }[];

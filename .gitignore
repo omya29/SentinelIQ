@@ -1,3 +1,27 @@
-﻿__pycache__/
-*.pyc
+# Environments and secrets
 .env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend
+node_modules/
+.output/
+.wrangler/
+dist/
+.tempmediaStorage/
+
+# Docker volumes and persistent data
+pgdata/
+ollama_data/
+
+# Local evaluation outputs
+results.json

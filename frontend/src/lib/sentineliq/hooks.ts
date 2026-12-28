@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as api from "./api";
 import { useMode } from "./mode";
-import type { FeedbackAction, IncidentStatus } from "./types";
+import type { FeedbackAction, IncidentStatus, TimeRange } from "./types";
 
 const STALE = 15_000;
 
@@ -14,9 +14,13 @@ export function useHealth() {
   });
 }
 
-export function useDashboardMetrics() {
+export function useDashboardMetrics(range: TimeRange = "24h") {
   const { mode } = useMode();
-  return useQuery({ queryKey: ["metrics", mode], queryFn: () => api.getDashboardMetrics(mode), staleTime: STALE });
+  return useQuery({
+    queryKey: ["metrics", mode, range],
+    queryFn: () => api.getDashboardMetrics(mode, range),
+    staleTime: STALE,
+  });
 }
 
 export function useAnalytics() {
@@ -24,9 +28,13 @@ export function useAnalytics() {
   return useQuery({ queryKey: ["analytics", mode], queryFn: () => api.getAnalytics(mode), staleTime: STALE });
 }
 
-export function useAlerts() {
+export function useAlerts(range?: TimeRange | "all") {
   const { mode } = useMode();
-  return useQuery({ queryKey: ["alerts", mode], queryFn: () => api.listAlerts(mode), staleTime: STALE });
+  return useQuery({
+    queryKey: ["alerts", mode, range ?? "all"],
+    queryFn: () => api.listAlerts(mode, range),
+    staleTime: STALE,
+  });
 }
 
 export function useIncidents() {
@@ -84,8 +92,12 @@ export function useIncidentActions(id: string) {
     mutationFn: (name: string) => api.assignIncident(mode, id, name),
     onSuccess: invalidate,
   });
+  const regenerateSummary = useMutation({
+    mutationFn: () => api.regenerateSummary(mode, id),
+    onSuccess: invalidate,
+  });
 
-  return { setStatus, addNote, assign };
+  return { setStatus, addNote, assign, regenerateSummary };
 }
 
 export function useIncidentFeedback(id: string) {

@@ -189,6 +189,28 @@ function InvestigationPage() {
             ? `Provider: ${incident.summary.provider} · Model: ${incident.summary.model} · Generated ${formatDateTime(incident.summary.generated_at)}`
             : undefined
         }
+        actions={
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7 gap-1.5 px-2 text-xs"
+            disabled={actions.regenerateSummary.isPending}
+            onClick={() => {
+              toast.info("Generating AI summary via Ollama (llama3)...");
+              actions.regenerateSummary.mutate(undefined, {
+                onSuccess: () => toast.success("AI summary generated successfully"),
+                onError: (err) => toast.error(`Failed to generate summary: ${err instanceof Error ? err.message : "error"}`),
+              });
+            }}
+          >
+            <Sparkles className="size-3 text-primary" aria-hidden />
+            {actions.regenerateSummary.isPending
+              ? "Generating…"
+              : incident.summary
+                ? "Regenerate"
+                : "Generate AI summary"}
+          </Button>
+        }
       >
         {incident.summary ? (
           <>
@@ -199,7 +221,25 @@ function InvestigationPage() {
             </p>
           </>
         ) : (
-          <AwaitingBackend label="No summary returned" />
+          <div className="flex flex-col items-center justify-center p-6 text-center space-y-2">
+            <p className="text-xs text-muted-foreground">No AI summary generated for this incident yet.</p>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 text-xs"
+              disabled={actions.regenerateSummary.isPending}
+              onClick={() => {
+                toast.info("Generating AI summary via Ollama (llama3)...");
+                actions.regenerateSummary.mutate(undefined, {
+                  onSuccess: () => toast.success("AI summary generated successfully"),
+                  onError: (err) => toast.error(`Failed to generate summary: ${err instanceof Error ? err.message : "error"}`),
+                });
+              }}
+            >
+              <Sparkles className="size-3.5 text-primary" aria-hidden />
+              {actions.regenerateSummary.isPending ? "Generating summary…" : "Generate AI summary"}
+            </Button>
+          </div>
         )}
       </Panel>
 

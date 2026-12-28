@@ -1,7 +1,7 @@
 -- Alerts: raw/normalized events pulled from Wazuh Indexer
 CREATE TABLE alerts (
     alert_id SERIAL PRIMARY KEY,
-    wazuh_alert_id VARCHAR(255),
+    wazuh_alert_id VARCHAR(255) UNIQUE,
     timestamp TIMESTAMP NOT NULL,
     rule_id VARCHAR(50),
     severity INTEGER,
@@ -26,6 +26,12 @@ CREATE TABLE incidents (
     status VARCHAR(50) DEFAULT 'open',
     assigned_analyst VARCHAR(255),
     summary TEXT,
+    prediction_set VARCHAR(255),
+    ai_abstained BOOLEAN DEFAULT FALSE,
+    ai_confidence_scores JSONB,
+    conformal_threshold NUMERIC(5,3),
+    conformal_model VARCHAR(100),
+    conformal_alpha NUMERIC(4,2),
     created_at TIMESTAMP DEFAULT NOW()
 );
 
@@ -68,5 +74,18 @@ CREATE TABLE analyst_feedback (
 -- Helpful indexes
 CREATE INDEX idx_alerts_timestamp ON alerts(timestamp);
 CREATE INDEX idx_alerts_host ON alerts(host);
+CREATE INDEX idx_alerts_host_timestamp ON alerts(host, timestamp);
 CREATE INDEX idx_incidents_status ON incidents(status);
 CREATE INDEX idx_incidents_priority ON incidents(priority_score);
+
+-- ============================================================================
+-- Migration statements for databases that already exist:
+-- ============================================================================
+-- ALTER TABLE alerts ADD CONSTRAINT alerts_wazuh_alert_id_unique UNIQUE (wazuh_alert_id);
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS prediction_set VARCHAR(255);
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ai_abstained BOOLEAN DEFAULT FALSE;
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS ai_confidence_scores JSONB;
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS conformal_threshold NUMERIC(5,3);
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS conformal_model VARCHAR(100);
+-- ALTER TABLE incidents ADD COLUMN IF NOT EXISTS conformal_alpha NUMERIC(4,2);
+-- CREATE INDEX IF NOT EXISTS idx_alerts_host_timestamp ON alerts(host, timestamp);

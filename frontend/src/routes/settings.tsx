@@ -32,7 +32,7 @@ function SettingsPage() {
             Live API
           </Button>
           <span className="text-xs text-muted-foreground">
-            In live mode, failed requests fall back to demo data and are labelled as such — never presented as real.
+            In live mode, the dashboard uses the backend data directly; failed requests display the real error or empty state instead of synthetic demo data.
           </span>
         </div>
       </Panel>

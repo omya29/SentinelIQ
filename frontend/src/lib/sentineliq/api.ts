@@ -28,6 +28,7 @@ import type {
   IncidentExplanation,
   IncidentStatus,
   MitreTechnique,
+  TimeRange,
   WazuhAlert,
 } from "./types";
 
@@ -70,12 +71,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 async function withFallback<T>(mode: Mode, path: string, demo: () => T, init?: RequestInit): Promise<Result<T>> {
   if (mode === "demo") return { data: demo(), source: "demo" };
   try {
-    return { data: await request<T>(path, init), source: "live" };
+    const data = await request<T>(path, init);
+    return { data, source: "live" };
   } catch (err) {
+    const message = err instanceof Error ? err.message : "Request failed";
     return {
-      data: demo(),
-      source: "demo",
-      error: err instanceof Error ? err.message : "Request failed",
+      data: undefined as unknown as T,
+      source: "live",
+      error: message,
     };
   }
 }
@@ -109,7 +112,18 @@ export const getHealth = (mode: Mode) =>
   withFallback<HealthResponse>(mode, "/api/health", () => demoHealth);
 
 /** GET /api/alerts */
-export const listAlerts = (mode: Mode) => withFallback<WazuhAlert[]>(mode, "/api/alerts", () => demoAlerts);
+export const listAlerts = (mode: Mode, range?: TimeRange | "all") =>
+  withFallback<WazuhAlert[]>(
+    mode,
+    range && range !== "all" ? `/api/alerts?time_range=${range}` : "/api/alerts",
+    () => {
+      if (!range || range === "all") return demoAlerts;
+      const hours = range === "24h" ? 24 : range === "7d" ? 168 : 720;
+      // In demo mode, filter based on timestamp relative to the most recent alert
+      const maxTs = Math.max(...demoAlerts.map((a) => new Date(a.timestamp).getTime()));
+      return demoAlerts.filter((a) => maxTs - new Date(a.timestamp).getTime() <= hours * 3600_000);
+    },
+  );
 
 /** GET /api/alerts/{id} */
 export const getAlert = (mode: Mode, id: string) =>
@@ -146,10 +160,24 @@ export const getIncidentMitre = (mode: Mode, id: string) =>
   withFallback<MitreTechnique[]>(mode, `/api/incidents/${id}/mitre`, () => demoMitre[id] ?? []);
 
 /** GET /api/dashboard/metrics */
-export const getDashboardMetrics = (mode: Mode) =>
-  withFallback<DashboardMetrics>(mode, "/api/dashboard/metrics", () => demoMetrics);
+export const getDashboardMetrics = (mode: Mode, range: TimeRange = "24h") =>
+  withFallback<DashboardMetrics>(
+    mode,
+    `/api/dashboard/metrics?time_range=${range}`,
+    () => {
+      const copy = { ...demoMetrics, time_range: range };
+      if (range === "24h") {
+        copy.alerts_in_range = copy.alerts_today;
+      } else if (range === "7d") {
+        copy.alerts_in_range = copy.alerts_today * 6;
+      } else {
+        copy.alerts_in_range = copy.alerts_today * 25;
+      }
+      return copy;
+    },
+  );
 
-/** GET /api/analytics (planned endpoint) */
+/** GET /api/analytics */
 export const getAnalytics = (mode: Mode) =>
   withFallback<AnalyticsMetrics>(mode, "/api/analytics", () => demoAnalytics);
 
@@ -242,20 +270,20 @@ export const API_ENDPOINTS = [
  * ------------------------------------------------------------------ */
 const demoFeedback: Record<string, IncidentFeedback[]> = {};
 
-/** GET /incidents/{id}/feedback */
+/** GET /api/incidents/{id}/feedback */
 export const getIncidentFeedback = (mode: Mode, id: string) =>
-  withFallback<IncidentFeedback[] | null>(mode, `/incidents/${id}/feedback`, () =>
+  withFallback<IncidentFeedback[] | null>(mode, `/api/incidents/${id}/feedback`, () =>
     mode === "live" ? null : [...(demoFeedback[id] ?? [])],
   );
 
-/** POST /incidents/{id}/feedback — in live mode a failure is thrown, never faked. */
+/** POST /api/incidents/{id}/feedback — in live mode a failure is thrown, never faked. */
 export async function submitIncidentFeedback(
   mode: Mode,
   id: string,
   body: { analyst: string; action: FeedbackAction; comment: string },
 ): Promise<Result<IncidentFeedback>> {
   if (mode === "live") {
-    const data = await request<IncidentFeedback>(`/incidents/${id}/feedback`, {
+    const data = await request<IncidentFeedback>(`/api/incidents/${id}/feedback`, {
       method: "POST",
       body: JSON.stringify(body),
     });
