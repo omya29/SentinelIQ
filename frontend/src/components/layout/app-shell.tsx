@@ -20,7 +20,7 @@ import { ChevronsLeft, ChevronsRight } from "lucide-react";
 import { PulseDot } from "@/components/soc/entity";
 import { AutoRefresh } from "./auto-refresh";
 import { cn } from "@/lib/utils";
-import { useHealth } from "@/lib/sentineliq/hooks";
+import { useHealth, useIncidents } from "@/lib/sentineliq/hooks";
 import { useMode } from "@/lib/sentineliq/mode";
 import { API_BASE_URL } from "@/lib/sentineliq/api";
 import { componentStateMeta } from "@/lib/sentineliq/display";
@@ -61,7 +61,7 @@ function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => 
   const pathname = useRouterState({ select: (s) => s.location.pathname });
 
   return (
-    <aside className={cn("sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-200 lg:flex", collapsed ? "w-14" : "w-56")}>
+    <aside className={cn("print-hide sticky top-0 hidden h-screen shrink-0 flex-col border-r border-border bg-sidebar transition-[width] duration-200 lg:flex", collapsed ? "w-14" : "w-56")}>
       <div className="flex h-14 items-center gap-2.5 border-b border-border px-4">
         <span title="Demo identity — authentication not yet implemented" className="flex size-7 items-center justify-center rounded-sm border border-primary/40 bg-primary/12">
           <Gauge className="size-4 text-primary" aria-hidden />
@@ -132,50 +132,79 @@ function StatusPill({
   detail: string;
 }) {
   const meta = componentStateMeta[state];
+  const isHealthy = state === "connected" || state === "loaded" || state === "available" || state === "online";
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span className="flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-1 text-[11px]">
-          {state === "unknown" ? <span className={cn("size-1.5 rounded-full", meta.dot)} aria-hidden /> : <PulseDot className={meta.dot} />}
+        <Link
+          to="/system-status"
+          className="flex items-center gap-1.5 rounded-sm border border-border bg-surface px-2 py-1 text-[11px] transition-colors hover:border-border-strong"
+        >
+          {isHealthy ? (
+            <span className={cn("size-1.5 rounded-full", meta.dot)} aria-hidden />
+          ) : (
+            <PulseDot className={meta.dot} />
+          )}
           <span className="text-muted-foreground">{name}</span>
           <span className={cn("font-mono font-semibold tracking-wider", meta.text)}>{meta.label}</span>
-        </span>
+        </Link>
       </TooltipTrigger>
-      <TooltipContent className="max-w-64">{detail}</TooltipContent>
+      <TooltipContent className="max-w-72">{detail}</TooltipContent>
     </Tooltip>
   );
 }
 
 function TopBar() {
   const { mode, setMode, analyst } = useMode();
-  const { data } = useHealth();
-  const health = data?.data;
+  const healthQuery = useHealth();
+  const incidentsQuery = useIncidents();
+  const health = healthQuery.data?.data;
+  const apiError = healthQuery.data?.error;
   const wazuh = health?.components.find((c) => c.key === "wazuh");
   const backend = health?.components.find((c) => c.key === "fastapi");
+  const postgres = health?.components.find((c) => c.key === "postgres");
+  const ollama = health?.components.find((c) => c.key === "ollama");
+
+  const attentionIncidents = (incidentsQuery.data?.data ?? [])
+    .filter((i) => i.status === "escalated" || i.severity === "critical" || i.severity === "high" || i.ai_abstained === true)
+    .sort((a, b) => new Date(b.last_seen).getTime() - new Date(a.last_seen).getTime())
+    .slice(0, 5);
 
   return (
-    <header className="flex h-14 shrink-0 items-center gap-3 border-b border-border bg-surface px-4">
+    <header className="print-hide flex h-14 shrink-0 items-center gap-3 border-b border-border bg-surface px-4">
       <div className="flex items-center gap-2 lg:hidden">
         <Gauge className="size-4 text-primary" aria-hidden />
         <span className="text-sm font-semibold">SentinelIQ</span>
       </div>
 
       <span className="flex items-center gap-1.5 rounded-sm border border-border-strong bg-background px-2 py-1 font-mono text-[10px] font-semibold tracking-widest text-muted-foreground">
-        <PulseDot className="bg-medium" />
-        ENV: LAB
+        <span className="size-1.5 rounded-full bg-medium" aria-hidden />
+        ENV: {health?.environment ?? "LAB"}
       </span>
 
-      <div className="hidden items-center gap-2 md:flex">
+      <div className="hidden items-center gap-1.5 md:flex">
         <StatusPill
-          name="Wazuh"
+          name="API"
+          state={apiError ? "disconnected" : backend?.state ?? "unknown"}
+          detail={apiError ? `SentinelIQ FastAPI unreachable at ${API_BASE_URL}: ${apiError}` : backend?.detail ?? `SentinelIQ FastAPI at ${API_BASE_URL}`}
+        />
+        <StatusPill
+          name="Wazuh Indexer"
           state={wazuh?.state ?? "unknown"}
           detail={wazuh?.detail ?? "Status is reported by the SentinelIQ backend; the browser never contacts Wazuh."}
         />
-        <StatusPill
-          name="API"
-          state={backend?.state ?? "unknown"}
-          detail={backend?.detail ?? `SentinelIQ FastAPI at ${API_BASE_URL}`}
-        />
+        <div className="hidden items-center gap-1.5 xl:flex">
+          <StatusPill
+            name="PostgreSQL"
+            state={postgres?.state ?? "unknown"}
+            detail={postgres?.detail ?? "Database status reported by GET /api/health."}
+          />
+          <StatusPill
+            name="Ollama"
+            state={ollama?.state ?? "unknown"}
+            detail={ollama?.detail ?? "Local LLM status reported by GET /api/health."}
+          />
+        </div>
       </div>
 
       <div className="ml-auto flex items-center gap-2">
@@ -200,23 +229,39 @@ function TopBar() {
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="icon" className="relative size-8" aria-label="Notifications">
               <Bell className="size-4" aria-hidden />
-              <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-critical" aria-hidden />
+              {attentionIncidents.length > 0 && (
+                <span className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-critical" aria-hidden />
+              )}
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-72">
-            <DropdownMenuLabel className="label-caps">Queue notifications</DropdownMenuLabel>
+          <DropdownMenuContent align="end" className="w-80">
+            <DropdownMenuLabel className="label-caps">
+              Queue attention ({attentionIncidents.length})
+            </DropdownMenuLabel>
             <DropdownMenuSeparator />
-            <DropdownMenuItem className="flex-col items-start gap-0.5">
-              <span className="text-xs font-medium">INC-2026-0043 escalated</span>
-              <span className="text-[11px] text-muted-foreground">Critical priority — win-workstation-02</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem className="flex-col items-start gap-0.5">
-              <span className="text-xs font-medium">INC-2026-0045 unassigned</span>
-              <span className="text-[11px] text-muted-foreground">High priority — db-node-01</span>
-            </DropdownMenuItem>
+            {attentionIncidents.length === 0 ? (
+              <div className="px-2 py-3 text-xs text-muted-foreground">
+                {incidentsQuery.data?.error
+                  ? "Queue unavailable — check API connection."
+                  : "No critical, high, escalated, or abstained incidents."}
+              </div>
+            ) : (
+              attentionIncidents.map((inc) => (
+                <DropdownMenuItem key={inc.id} asChild className="flex-col items-start gap-0.5">
+                  <Link to="/incidents/$incidentId" params={{ incidentId: inc.id }}>
+                    <span className="text-xs font-medium text-foreground">
+                      #{inc.id} · {inc.status === "escalated" ? "Escalated" : inc.ai_abstained ? "Review required (abstained)" : `${inc.severity.toUpperCase()} severity`}
+                    </span>
+                    <span className="truncate text-[11px] text-muted-foreground">
+                      {inc.host} · {inc.alert_count} alerts
+                    </span>
+                  </Link>
+                </DropdownMenuItem>
+              ))
+            )}
             <DropdownMenuSeparator />
             <DropdownMenuItem asChild>
-              <Link to="/incidents" className="text-xs">
+              <Link to="/incidents" className="text-xs text-primary">
                 Open incident queue
               </Link>
             </DropdownMenuItem>
@@ -229,8 +274,9 @@ function TopBar() {
           </span>
           <div className="hidden leading-tight sm:block">
             <p className="text-xs font-medium text-foreground">{analyst}</p>
-            <p className="text-[10px] text-muted-foreground">Tier 2 analyst</p>
-            <p className="text-[9px] uppercase tracking-wider text-medium" title="This identity is a hardcoded placeholder. No login exists yet.">Demo identity — auth not implemented</p>
+            <p className="text-[10px] text-muted-foreground" title="Placeholder analyst identity — authentication is not implemented.">
+              Tier 2 · local profile
+            </p>
           </div>
         </div>
       </div>
@@ -241,7 +287,7 @@ function TopBar() {
 function MobileNav() {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   return (
-    <nav className="flex gap-1 overflow-x-auto border-b border-border bg-sidebar px-2 py-1.5 lg:hidden">
+    <nav className="print-hide flex gap-1 overflow-x-auto border-b border-border bg-sidebar px-2 py-1.5 lg:hidden">
       {NAV.map((item) => {
         const active = item.to === "/" ? pathname === "/" : pathname.startsWith(item.to);
         return (
@@ -272,7 +318,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         <TopBar />
         <MobileNav />
         {mode === "demo" && (
-          <div className="flex items-center gap-2 border-b border-medium/30 bg-medium-soft px-4 py-1.5 text-[11px] text-medium">
+          <div className="print-hide flex items-center gap-2 border-b border-medium/30 bg-medium-soft px-4 py-1.5 text-[11px] text-medium">
             <Activity className="size-3.5" aria-hidden />
             <span>
               <strong className="font-semibold">DEMO DATA</strong> — synthetic lab dataset. No live Wazuh alerts, no

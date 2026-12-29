@@ -92,7 +92,41 @@ export function formatDuration(fromIso: string, toIso: string) {
   return m > 0 ? `${m}m ${s}s` : `${s}s`;
 }
 
+export function formatTimeGap(prevIso: string, currIso: string) {
+  const ms = Math.max(0, new Date(currIso).getTime() - new Date(prevIso).getTime());
+  if (ms < 1000) return `+${Math.round(ms)}ms`;
+  const secs = ms / 1000;
+  if (secs < 60) return `+${secs < 10 ? secs.toFixed(1) : Math.round(secs)}s`;
+  const m = Math.floor(secs / 60);
+  const s = Math.round(secs % 60);
+  return s > 0 ? `+${m}m ${s}s` : `+${m}m`;
+}
+
+/**
+ * Formats backend MITRE rule-match weight safely.
+ * The backend stores integer rule weights on a 0–100 scale (e.g. 60), whereas
+ * demo entries may use 0–1 floats (e.g. 0.6). Values outside expected bounds or
+ * null/undefined return null so the UI never fabricates or inflates percentages.
+ */
+export function formatMitreRuleScore(confidence: number | null | undefined): string | null {
+  if (confidence == null || Number.isNaN(confidence) || confidence < 0) return null;
+  if (confidence <= 1) return `${Math.round(confidence * 100)} / 100`;
+  if (confidence <= 100) return `${Math.round(confidence)} / 100`;
+  return null;
+}
+
+export function formatDateTimeWithZone(iso: string) {
+  return `${formatDateTime(iso)} IST`;
+}
+
+export function valueOrUnavailable(value: string | number | null | undefined) {
+  if (value === null || value === undefined) return "Not available";
+  const text = String(value).trim();
+  return text.length > 0 ? text : "Not available";
+}
+
 export function eventTypeLabel(type: string) {
+  if (!type || type.toLowerCase() === "unknown") return "Not available";
   return type.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
 

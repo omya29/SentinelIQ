@@ -6,7 +6,7 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog";
-import { AwaitingBackend, Panel } from "@/components/soc/primitives";
+import { EmptyState, ErrorState, LoadingState, Panel } from "@/components/soc/primitives";
 import { useIncidentFeedback, useSubmitFeedback } from "@/lib/sentineliq/hooks";
 import { useMode } from "@/lib/sentineliq/mode";
 import { formatDateTime } from "@/lib/sentineliq/display";
@@ -61,10 +61,20 @@ export function FeedbackPanel({ incidentId }: { incidentId: string }) {
         </Button>
       </div>
 
-      {history === null ? (
-        <AwaitingBackend label="Feedback history — awaiting backend data" />
-      ) : history.length === 0 ? (
-        <p className="text-xs text-muted-foreground">No feedback recorded for this incident yet.</p>
+      {feedback.isLoading ? (
+        <LoadingState label="Loading feedback history…" />
+      ) : feedback.data?.error ? (
+        <ErrorState
+          title="Feedback history unavailable"
+          detail={feedback.data.error}
+          onRetry={() => void feedback.refetch()}
+        />
+      ) : history === null || history.length === 0 ? (
+        <EmptyState
+          title="No feedback recorded yet"
+          description="Confirm or dismiss the AI triage decision above to build analyst ground truth."
+          className="min-h-20 py-4"
+        />
       ) : (
         <ul className="space-y-1.5">
           {[...history].reverse().map((f, i) => (
@@ -87,7 +97,7 @@ export function FeedbackPanel({ incidentId }: { incidentId: string }) {
           <DialogHeader>
             <DialogTitle className="text-sm">{open ? LABEL[open] : ""}</DialogTitle>
             <DialogDescription className="text-xs">
-              Submitting as <span className="font-mono">{analyst}</span> for {incidentId}.
+              Submitting as <span className="font-mono">{analyst}</span> for incident <span className="font-mono">#{incidentId}</span>.
             </DialogDescription>
           </DialogHeader>
           <Textarea

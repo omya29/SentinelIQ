@@ -12,9 +12,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { PageHeader, Panel, SeverityBadge, SourceBadge, StatusBadge } from "@/components/soc/primitives";
+import { EmptyState, ErrorState, LoadingState, PageHeader, Panel, SeverityBadge, SourceBadge, StatusBadge } from "@/components/soc/primitives";
 import { useIncidents } from "@/lib/sentineliq/hooks";
-import { INCIDENT_STATUSES, SEVERITY_ORDER, formatDateTime, severityMeta, statusMeta } from "@/lib/sentineliq/display";
+import { INCIDENT_STATUSES, SEVERITY_ORDER, formatDateTimeWithZone, severityMeta, statusMeta } from "@/lib/sentineliq/display";
 
 export const Route = createFileRoute("/incidents/")({
   head: () => ({
@@ -52,7 +52,7 @@ function withinWindow(iso: string, window: string, now: number) {
 }
 
 function IncidentsPage() {
-  const { data, isLoading } = useIncidents();
+  const { data, isLoading, refetch } = useIncidents();
   const incidents = data?.data ?? [];
 
   const [q, setQ] = useState("");
@@ -121,6 +121,8 @@ function IncidentsPage() {
     setSourceIp("all");
     setTechnique("all");
     setTimeWindow("all");
+    setAbstainedOnly(false);
+    setPage(1);
   };
 
   return (
@@ -132,7 +134,7 @@ function IncidentsPage() {
         actions={<SourceBadge source={data?.source} error={data?.error} />}
       />
 
-      <Panel title="Filters" className="sticky top-0 z-20 shadow-lg shadow-background/60" bodyClassName="p-3">
+      <Panel title="Filters" bodyClassName="p-3">
         <div className="grid gap-2 md:grid-cols-3 xl:grid-cols-7">
           <div className="relative xl:col-span-2">
             <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" aria-hidden />
@@ -251,15 +253,30 @@ function IncidentsPage() {
             <tbody>
               {isLoading && (
                 <tr>
-                  <td colSpan={12} className="px-4 py-8 text-center text-xs text-muted-foreground">
-                    Loading incidents…
+                  <td colSpan={12} className="p-4">
+                    <LoadingState label="Loading incidents…" />
                   </td>
                 </tr>
               )}
-              {!isLoading && rows.length === 0 && (
+              {!isLoading && data?.error && (
                 <tr>
-                  <td colSpan={12} className="px-4 py-8 text-center text-xs text-muted-foreground">
-                    No incidents match the current filters.
+                  <td colSpan={12} className="p-4">
+                    <ErrorState title="Unable to load incidents" detail={data.error} onRetry={() => void refetch()} />
+                  </td>
+                </tr>
+              )}
+              {!isLoading && !data?.error && rows.length === 0 && (
+                <tr>
+                  <td colSpan={12} className="p-4">
+                    <EmptyState
+                      title="No incidents match the current filters"
+                      description="Adjust or clear your filters to view the full incident queue."
+                      action={
+                        <Button variant="outline" size="sm" className="h-7 text-xs" onClick={resetFilters}>
+                          Reset filters
+                        </Button>
+                      }
+                    />
                   </td>
                 </tr>
               )}
@@ -299,8 +316,8 @@ function IncidentsPage() {
                     </Link>
                   </td>
                   <td className="px-3 py-2 font-mono text-xs">{inc.alert_count}</td>
-                  <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">{formatDateTime(inc.first_seen)}</td>
-                  <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">{formatDateTime(inc.last_seen)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-muted-foreground">{formatDateTimeWithZone(inc.first_seen)}</td>
+                  <td className="whitespace-nowrap px-3 py-2 font-mono text-[11px] text-muted-foreground">{formatDateTimeWithZone(inc.last_seen)}</td>
                   <td className="px-3 py-2"><Entity value={inc.host} kind="host" /></td>
                   <td className="px-3 py-2"><Entity value={inc.source_ip} kind="ip" /></td>
                   <td className="px-3 py-2 font-mono text-xs text-primary">{inc.mitre_techniques.join(", ") || "—"}</td>

@@ -1,4 +1,3 @@
-import { AbstentionBadge } from "@/components/soc/abstention";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Fragment, useMemo, useState } from "react";
 import {
@@ -17,40 +16,46 @@ import {
 } from "recharts";
 import {
   AlertTriangle,
-  Calendar,
   ChevronDown,
   ChevronUp,
   Clock,
   ExternalLink,
   Layers,
   Search,
+  Server,
   ShieldAlert,
   ShieldCheck,
   Siren,
-  SlidersHorizontal,
 } from "lucide-react";
+import { AbstentionBadge } from "@/components/soc/abstention";
 import { KpiCard } from "@/components/soc/kpi-card";
 import { PipelineFlow } from "@/components/soc/pipeline";
 import { JsonViewer } from "@/components/soc/json-viewer";
+import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
-  AwaitingBackend,
   CorrelationBadge,
+  EmptyState,
+  ErrorState,
+  LoadingState,
   PageHeader,
   Panel,
   SeverityBadge,
   SourceBadge,
+  StateIndicator,
   StatusBadge,
 } from "@/components/soc/primitives";
-import { useAlerts, useDashboardMetrics, useIncidents } from "@/lib/sentineliq/hooks";
+import { useAlerts, useDashboardMetrics, useHealth, useIncidents } from "@/lib/sentineliq/hooks";
 import {
   eventTypeLabel,
-  formatDateTime,
+  formatDateTimeWithZone,
   formatTime,
   SEVERITY_ORDER,
   severityMeta,
+  valueOrUnavailable,
 } from "@/lib/sentineliq/display";
-import type { TimeRange } from "@/lib/sentineliq/types";
+import type { ComponentState, TimeRange } from "@/lib/sentineliq/types";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -59,7 +64,7 @@ export const Route = createFileRoute("/")({
       {
         name: "description",
         content:
-          "Live SOC overview: correlated incident queue, alert volume, severity distribution and MITRE technique spread from the SentinelIQ backend.",
+          "SOC overview: service status, alert activity, severity distribution, recent alerts and correlated incident queue from the SentinelIQ backend.",
       },
       { property: "og:title", content: "SOC Overview — SentinelIQ Triage Console" },
       {
@@ -89,33 +94,37 @@ const tooltipStyle = {
   labelStyle: { color: "var(--muted-foreground)", fontSize: 11 },
 };
 
-const TIME_RANGES: {
+interface TimeRangeOption {
   key: TimeRange;
   label: string;
   badge: string;
   periodLabel: string;
   chartSubtitle: string;
-}[] = [
-  {
-    key: "24h",
-    label: "Last 24 Hours",
-    badge: "24h",
-    periodLabel: "Past 24 hours",
-    chartSubtitle: "Hourly volume (Last 24 hours)",
-  },
+}
+
+const DEFAULT_RANGE: TimeRangeOption = {
+  key: "24h",
+  label: "Last 24h",
+  badge: "24h",
+  periodLabel: "Past 24 hours",
+  chartSubtitle: "Hourly volume (past 24 hours)",
+};
+
+const TIME_RANGES: TimeRangeOption[] = [
+  DEFAULT_RANGE,
   {
     key: "7d",
-    label: "Last 7 Days",
+    label: "Last 7d",
     badge: "7d",
     periodLabel: "Past 7 days",
-    chartSubtitle: "Daily volume (Last 7 days)",
+    chartSubtitle: "Daily volume (past 7 days)",
   },
   {
     key: "30d",
-    label: "Last 30 Days",
+    label: "Last 30d",
     badge: "30d",
     periodLabel: "Past 30 days",
-    chartSubtitle: "Daily volume (Last 30 days)",
+    chartSubtitle: "Daily volume (past 30 days)",
   },
 ];
 
@@ -125,166 +134,222 @@ function OverviewPage() {
   const [selectedSeverity, setSelectedSeverity] = useState("all");
   const [expandedAlert, setExpandedAlert] = useState<string | null>(null);
   const [alertsPage, setAlertsPage] = useState(1);
-  const alertsPerPage = 10;
+  const alertsPerPage = 8;
 
+  const healthQuery = useHealth();
   const metricsQuery = useDashboardMetrics(timeRange);
   const alertsQuery = useAlerts(timeRange);
   const incidentsQuery = useIncidents();
 
+  const health = healthQuery.data?.data;
   const m = metricsQuery.data?.data;
   const alerts = alertsQuery.data?.data ?? [];
   const incidents = incidentsQuery.data?.data ?? [];
 
-  const queue = [...incidents].sort((a, b) => b.priority_score - a.priority_score);
+  const currentOption = TIME_RANGES.find((t) => t.key === timeRange) ?? DEFAULT_RANGE;
 
-  const currentOption = TIME_RANGES.find((t) => t.key === timeRange) ?? TIME_RANGES[0];
+  const queue = useMemo(
+    () =>
+      [...incidents]
+        .sort((a, b) => b.priority_score - a.priority_score || new Date(b.last_seen).getTime() - new Date(a.last_seen).getTime())
+        .slice(0, 10),
+    [incidents],
+  );
+
+  const attentionCount = useMemo(
+    () => incidents.filter((i) => i.severity === "critical" || i.severity === "high" || i.status === "escalated").length,
+    [incidents],
+  );
 
   const filteredAlerts = useMemo(() => {
+    const query = alertSearch.trim().toLowerCase();
     return alerts
       .filter((a) => (selectedSeverity === "all" ? true : a.severity === selectedSeverity))
       .filter((a) =>
-        alertSearch
+        query
           ? `${a.id} ${a.rule_id} ${a.rule_description} ${a.host} ${a.source_ip ?? ""} ${a.username ?? ""}`
               .toLowerCase()
-              .includes(alertSearch.toLowerCase())
+              .includes(query)
           : true,
       )
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   }, [alerts, selectedSeverity, alertSearch]);
 
-  const totalAlertPages = Math.ceil(filteredAlerts.length / alertsPerPage) || 1;
+  const totalAlertPages = Math.max(1, Math.ceil(filteredAlerts.length / alertsPerPage));
+  const currentPage = Math.min(alertsPage, totalAlertPages);
   const paginatedAlerts = filteredAlerts.slice(
-    (alertsPage - 1) * alertsPerPage,
-    alertsPage * alertsPerPage,
+    (currentPage - 1) * alertsPerPage,
+    currentPage * alertsPerPage,
   );
+
+  const serviceRows: { label: string; state: ComponentState; detail: string }[] = [
+    {
+      label: "Wazuh Manager",
+      state: "unknown",
+      detail: "Not polled separately by /api/health — only Wazuh Indexer reachability is checked.",
+    },
+    {
+      label: "Wazuh Indexer",
+      state: health?.components.find((c) => c.key === "wazuh")?.state ?? "unknown",
+      detail: health?.components.find((c) => c.key === "wazuh")?.detail ?? "Status unavailable",
+    },
+    {
+      label: "SentinelIQ API",
+      state: healthQuery.data?.error ? "disconnected" : health?.components.find((c) => c.key === "fastapi")?.state ?? "unknown",
+      detail: healthQuery.data?.error ?? health?.components.find((c) => c.key === "fastapi")?.detail ?? "Status unavailable",
+    },
+    {
+      label: "PostgreSQL",
+      state: health?.components.find((c) => c.key === "postgres")?.state ?? "unknown",
+      detail: health?.components.find((c) => c.key === "postgres")?.detail ?? "Status unavailable",
+    },
+    {
+      label: "Ollama",
+      state: health?.components.find((c) => c.key === "ollama")?.state ?? "unknown",
+      detail: health?.components.find((c) => c.key === "ollama")?.detail ?? "Status unavailable",
+    },
+  ];
+
+  const hasCorrelationData = m ? m.correlation_ratio.correlated + m.correlation_ratio.uncorrelated > 0 : false;
+  const maxMitre = m && m.mitre_distribution.length > 0 ? Math.max(...m.mitre_distribution.map((t) => t.count)) : 1;
 
   return (
     <div className="space-y-4">
+      {/* 1. Page title and system status */}
       <PageHeader
-        eyebrow="Security Operations Center"
+        eyebrow="Operations"
         title="SOC Overview"
-        description="SentinelIQ correlates Wazuh alerts into incidents, scores them with XGBoost, explains the score with SHAP and adds MITRE ATT&CK context for the analyst."
-        actions={<SourceBadge source={metricsQuery.data?.source} error={metricsQuery.data?.error} />}
+        description="Operational view of Wazuh alert intake, correlated incidents, XGBoost prioritization, SHAP explanations and MITRE ATT&CK context."
+        actions={
+          <>
+            <div className="inline-flex rounded-sm border border-border bg-surface p-0.5 text-xs" role="group" aria-label="Telemetry time window">
+              {TIME_RANGES.map((option) => {
+                const active = timeRange === option.key;
+                return (
+                  <button
+                    key={option.key}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => {
+                      setTimeRange(option.key);
+                      setAlertsPage(1);
+                    }}
+                    className={cn(
+                      "rounded-[3px] px-2.5 py-1 font-mono text-[11px] font-medium transition-colors",
+                      active ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {option.label}
+                  </button>
+                );
+              })}
+            </div>
+            <SourceBadge source={metricsQuery.data?.source} error={metricsQuery.data?.error} />
+          </>
+        }
       />
 
-      {/* 3 Time Range Options Bar */}
-      <div className="flex flex-col gap-3 rounded-lg border border-border bg-card/70 p-3.5 sm:flex-row sm:items-center sm:justify-between shadow-sm backdrop-blur-sm">
-        <div className="flex items-center gap-3">
-          <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary border border-primary/20">
-            <Clock className="size-4" />
-          </div>
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Alert Telemetry Window
-              </span>
-              <span className="inline-flex items-center rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500 border border-emerald-500/20">
-                Live Backend Filter
-              </span>
-            </div>
-            <p className="text-xs text-foreground/80 mt-0.5">
-              Showing alerts and metrics for{" "}
-              <span className="font-semibold text-foreground">{currentOption.label}</span>{" "}
-              <span className="text-muted-foreground font-mono">({alerts.length} alerts loaded)</span>
-            </p>
-          </div>
+      <div className="panel flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
+          <span className="label-caps flex items-center gap-1.5">
+            <Server className="size-3.5 text-muted-foreground" aria-hidden /> Service status
+          </span>
+          {serviceRows.map((svc) => (
+            <span key={svc.label} title={svc.detail} className="flex items-center gap-2 text-xs">
+              <span className="text-muted-foreground">{svc.label}</span>
+              <StateIndicator state={svc.state} />
+            </span>
+          ))}
         </div>
-
-        {/* The 3 Interactive Toggle Options */}
-        <div className="inline-flex rounded-lg border border-border bg-surface p-1 shadow-inner text-xs">
-          {TIME_RANGES.map((option) => {
-            const active = timeRange === option.key;
-            return (
-              <button
-                key={option.key}
-                type="button"
-                onClick={() => {
-                  setTimeRange(option.key);
-                  setAlertsPage(1);
-                }}
-                className={`relative flex items-center gap-2 rounded-md px-3.5 py-1.5 font-medium transition-all ${
-                  active
-                    ? "bg-primary text-primary-foreground shadow-sm"
-                    : "text-muted-foreground hover:text-foreground hover:bg-surface-elevated/70"
-                }`}
-              >
-                <span>{option.label}</span>
-                {active && (
-                  <span className="rounded-full bg-primary-foreground/20 px-1.5 py-0.2 text-[10px] font-bold">
-                    {alerts.length}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </div>
+        <Link to="/system-status" className="text-xs text-primary hover:underline">
+          View health details
+        </Link>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
+      {metricsQuery.data?.error && (
+        <ErrorState
+          title="Dashboard metrics unavailable"
+          detail={`Could not reach SentinelIQ API (${metricsQuery.data.error}). Other services may still be running.`}
+          onRetry={() => void metricsQuery.refetch()}
+        />
+      )}
+
+      {/* 2. Key SOC metrics */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
         <KpiCard
           label="Critical incidents"
-          value={m?.critical_incidents ?? "—"}
-          accent="critical"
-          icon={<Siren className="size-4" />}
+          value={metricsQuery.isLoading ? "…" : (m?.critical_incidents ?? "—")}
+          hint={m && m.critical_incidents > 0 ? "Immediate analyst review" : "Active critical queue"}
+          accent={m && m.critical_incidents > 0 ? "critical" : "neutral"}
+          icon={<Siren className="size-4" aria-hidden />}
         />
         <KpiCard
           label="High priority"
-          value={m?.high_incidents ?? "—"}
-          accent="high"
-          icon={<ShieldAlert className="size-4" />}
+          value={metricsQuery.isLoading ? "…" : (m?.high_incidents ?? "—")}
+          hint={attentionCount > 0 ? `${attentionCount} high/critical/escalated` : "Active high queue"}
+          accent={m && m.high_incidents > 0 ? "high" : "neutral"}
+          icon={<ShieldAlert className="size-4" aria-hidden />}
         />
         <KpiCard
           label="Open incidents"
-          value={m?.open_incidents ?? "—"}
+          value={metricsQuery.isLoading ? "…" : (m?.open_incidents ?? "—")}
+          hint="Unresolved queue items"
           accent="neutral"
-          icon={<Layers className="size-4" />}
+          icon={<Layers className="size-4" aria-hidden />}
         />
         <KpiCard
           label={`Alerts (${currentOption.badge})`}
-          value={m?.alerts_in_range ?? alerts.length}
+          value={metricsQuery.isLoading || alertsQuery.isLoading ? "…" : (m?.alerts_in_range ?? alerts.length)}
           hint={currentOption.periodLabel}
           accent="low"
-          icon={<AlertTriangle className="size-4" />}
+          icon={<AlertTriangle className="size-4" aria-hidden />}
         />
         <KpiCard
           label="Correlated incidents"
-          value={m?.correlated_incidents ?? "—"}
+          value={metricsQuery.isLoading ? "…" : (m?.correlated_incidents ?? "—")}
+          hint="5-minute host window"
           accent="ok"
-          icon={<ShieldCheck className="size-4" />}
+          icon={<ShieldCheck className="size-4" aria-hidden />}
         />
         <KpiCard
           label="Avg triage time"
           value={m?.avg_triage_minutes != null ? `${m.avg_triage_minutes}m` : "—"}
-          hint={m?.avg_triage_minutes == null ? "Awaiting backend data" : "Measured on closed incidents"}
+          hint={m?.avg_triage_minutes == null ? "Not provided by backend" : "Measured on closed incidents"}
           accent="medium"
-          icon={<Clock className="size-4" />}
+          icon={<Clock className="size-4" aria-hidden />}
         />
       </div>
 
-      <Panel title="Processing pipeline" subtitle="Where each stage runs and who owns it">
-        <PipelineFlow />
-      </Panel>
-
+      {/* 3. Alert activity and incident distribution */}
       <div className="grid gap-4 xl:grid-cols-3">
         <Panel
-          title="Alerts and incidents over time"
+          title="Alert and incident activity"
           subtitle={currentOption.chartSubtitle}
           className="xl:col-span-2"
-          actions={
-            <div className="flex items-center gap-2">
-              <span className="font-mono text-[11px] text-muted-foreground bg-surface px-2 py-0.5 rounded border border-border">
-                {currentOption.label}
-              </span>
-              <SourceBadge source={metricsQuery.data?.source} />
-            </div>
-          }
+          actions={<span className="font-mono text-[11px] text-muted-foreground">{currentOption.label}</span>}
         >
-          {m ? (
-            <ResponsiveContainer width="100%" height={220}>
+          {metricsQuery.isLoading ? (
+            <LoadingState label="Loading activity timeline…" />
+          ) : !m ? (
+            <EmptyState title="Activity timeline unavailable" description="Connect the SentinelIQ API to display telemetry." />
+          ) : m.alerts_over_time.length === 0 ? (
+            <EmptyState
+              title={`No alerts recorded in ${currentOption.periodLabel.toLowerCase()}`}
+              description="Try switching to a wider window to inspect earlier ingested alerts."
+              action={
+                timeRange !== "30d" ? (
+                  <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setTimeRange(timeRange === "24h" ? "7d" : "30d")}>
+                    View {timeRange === "24h" ? "Last 7d" : "Last 30d"}
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <ResponsiveContainer width="100%" height={230}>
               <AreaChart data={m.alerts_over_time}>
                 <CartesianGrid stroke="var(--border)" vertical={false} />
                 <XAxis dataKey="bucket" {...axis} />
-                <YAxis {...axis} width={28} />
+                <YAxis {...axis} width={32} allowDecimals={false} />
                 <RTooltip {...tooltipStyle} />
                 <Area
                   type="monotone"
@@ -292,7 +357,7 @@ function OverviewPage() {
                   name="Alerts"
                   stroke="var(--chart-1)"
                   fill="var(--chart-1)"
-                  fillOpacity={0.18}
+                  fillOpacity={0.14}
                   strokeWidth={2}
                 />
                 <Area
@@ -301,20 +366,22 @@ function OverviewPage() {
                   name="Incidents"
                   stroke="var(--chart-3)"
                   fill="var(--chart-3)"
-                  fillOpacity={0.15}
+                  fillOpacity={0.12}
                   strokeWidth={2}
                 />
               </AreaChart>
             </ResponsiveContainer>
-          ) : (
-            <AwaitingBackend />
           )}
         </Panel>
 
-        <Panel title="Incidents by severity" subtitle="Current open incident mix">
-          {m ? (
-            <ResponsiveContainer width="100%" height={220}>
-              <BarChart data={m.incidents_by_severity} layout="vertical" margin={{ left: 8 }}>
+        <Panel title="Incidents by severity" subtitle="Wazuh-derived max alert severity">
+          {metricsQuery.isLoading ? (
+            <LoadingState label="Loading severity mix…" />
+          ) : !m ? (
+            <EmptyState title="Severity distribution unavailable" />
+          ) : (
+            <ResponsiveContainer width="100%" height={230}>
+              <BarChart data={m.incidents_by_severity} layout="vertical" margin={{ left: 4, right: 12 }}>
                 <CartesianGrid stroke="var(--border)" horizontal={false} />
                 <XAxis type="number" {...axis} allowDecimals={false} />
                 <YAxis type="category" dataKey="severity" {...axis} width={64} />
@@ -326,136 +393,212 @@ function OverviewPage() {
                 </Bar>
               </BarChart>
             </ResponsiveContainer>
-          ) : (
-            <AwaitingBackend />
           )}
         </Panel>
       </div>
 
-      <div className="grid gap-4 xl:grid-cols-4">
-        <Panel title="Alert-to-incident correlation" subtitle={`Correlation ratio (${currentOption.periodLabel})`}>
-          {m ? (
-            <ResponsiveContainer width="100%" height={200}>
-              <PieChart>
-                <Pie
-                  data={[
-                    { name: "Correlated", value: m.correlation_ratio.correlated },
-                    { name: "Uncorrelated", value: m.correlation_ratio.uncorrelated },
-                  ]}
-                  dataKey="value"
-                  innerRadius={48}
-                  outerRadius={72}
-                  paddingAngle={2}
-                  stroke="var(--card)"
-                >
-                  <Cell fill="var(--chart-1)" />
-                  <Cell fill="var(--border-strong)" />
-                </Pie>
-                <RTooltip {...tooltipStyle} />
-              </PieChart>
-            </ResponsiveContainer>
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+        <Panel title="Correlation ratio" subtitle="Alerts linked vs unlinked">
+          {metricsQuery.isLoading ? (
+            <LoadingState />
+          ) : !m || !hasCorrelationData ? (
+            <EmptyState title="No correlation counts available" />
           ) : (
-            <AwaitingBackend />
+            <div className="flex flex-col items-center gap-2">
+              <ResponsiveContainer width="100%" height={160}>
+                <PieChart>
+                  <Pie
+                    data={[
+                      { name: "Correlated", value: m.correlation_ratio.correlated },
+                      { name: "Uncorrelated", value: m.correlation_ratio.uncorrelated },
+                    ]}
+                    dataKey="value"
+                    innerRadius={44}
+                    outerRadius={66}
+                    paddingAngle={2}
+                    stroke="var(--card)"
+                  >
+                    <Cell fill="var(--chart-1)" />
+                    <Cell fill="var(--border-strong)" />
+                  </Pie>
+                  <RTooltip {...tooltipStyle} />
+                </PieChart>
+              </ResponsiveContainer>
+              <div className="flex gap-4 font-mono text-[11px] text-muted-foreground">
+                <span>Correlated: <strong className="text-foreground">{m.correlation_ratio.correlated}</strong></span>
+                <span>Uncorrelated: <strong className="text-foreground">{m.correlation_ratio.uncorrelated}</strong></span>
+              </div>
+            </div>
           )}
         </Panel>
 
-        <Panel title="Top affected hosts" subtitle={`Alert volume per Wazuh agent (${currentOption.periodLabel})`}>
-          {m ? (
-            <ResponsiveContainer width="100%" height={200}>
-              <BarChart data={m.top_hosts} layout="vertical">
+        <Panel title="Top affected hosts" subtitle={currentOption.periodLabel}>
+          {metricsQuery.isLoading ? (
+            <LoadingState />
+          ) : !m || m.top_hosts.length === 0 ? (
+            <EmptyState title="No host data in window" />
+          ) : (
+            <ResponsiveContainer width="100%" height={190}>
+              <BarChart data={m.top_hosts} layout="vertical" margin={{ right: 12 }}>
                 <CartesianGrid stroke="var(--border)" horizontal={false} />
                 <XAxis type="number" {...axis} allowDecimals={false} />
-                <YAxis type="category" dataKey="host" {...axis} width={110} />
+                <YAxis type="category" dataKey="host" {...axis} width={96} />
                 <RTooltip {...tooltipStyle} />
                 <Bar dataKey="alerts" name="Alerts" fill="var(--chart-1)" radius={[0, 3, 3, 0]} barSize={14} />
               </BarChart>
             </ResponsiveContainer>
-          ) : (
-            <AwaitingBackend />
           )}
         </Panel>
 
-        <Panel title="Top source IPs" subtitle={`Most frequent alert sources (${currentOption.periodLabel})`}>
-          {m ? (
-            <ResponsiveContainer width="100%" height={200}>
-              <BarChart data={m.top_source_ips} layout="vertical">
+        <Panel title="Top source IPs" subtitle={currentOption.periodLabel}>
+          {metricsQuery.isLoading ? (
+            <LoadingState />
+          ) : !m || m.top_source_ips.length === 0 ? (
+            <EmptyState title="No source IPs recorded" description="Selected alerts do not contain source IP fields." />
+          ) : (
+            <ResponsiveContainer width="100%" height={190}>
+              <BarChart data={m.top_source_ips} layout="vertical" margin={{ right: 12 }}>
                 <CartesianGrid stroke="var(--border)" horizontal={false} />
                 <XAxis type="number" {...axis} allowDecimals={false} />
-                <YAxis type="category" dataKey="source_ip" {...axis} width={100} />
+                <YAxis type="category" dataKey="source_ip" {...axis} width={104} />
                 <RTooltip {...tooltipStyle} />
                 <Bar dataKey="alerts" name="Alerts" fill="var(--chart-3)" radius={[0, 3, 3, 0]} barSize={14} />
               </BarChart>
             </ResponsiveContainer>
-          ) : (
-            <AwaitingBackend />
           )}
         </Panel>
 
-        <Panel title="MITRE technique heatmap" subtitle="From backend-provided mappings only">
-          {m ? (
-            <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3">
-              {m.mitre_distribution.map((tech) => {
-                const max = Math.max(...m.mitre_distribution.map((t) => t.count));
-                const pct = Math.round(15 + (tech.count / max) * 70);
-                return (
-                  <div
-                    key={tech.technique_id}
-                    title={`${tech.technique_id} ${tech.name}: ${tech.count} alerts`}
-                    className="rounded-sm border border-border p-2"
-                    style={{ backgroundColor: `color-mix(in oklab, var(--critical) ${pct}%, var(--card))` }}
-                  >
-                    <div className="flex items-baseline justify-between gap-1">
-                      <span className="font-mono text-[11px] font-semibold text-foreground">{tech.technique_id}</span>
-                      <span className="font-mono text-[11px] text-foreground">{tech.count}</span>
-                    </div>
-                    <p className="mt-0.5 truncate text-[10px] text-foreground/80">{tech.name}</p>
-                  </div>
-                );
-              })}
-            </div>
+        <Panel
+          title="MITRE techniques"
+          subtitle="Backend-mapped techniques"
+          actions={
+            <Link to="/mitre" className="text-xs text-primary hover:underline">
+              Explore
+            </Link>
+          }
+        >
+          {metricsQuery.isLoading ? (
+            <LoadingState />
+          ) : !m || m.mitre_distribution.length === 0 ? (
+            <EmptyState title="No MITRE mappings returned" />
           ) : (
-            <AwaitingBackend />
+            <ul className="space-y-2.5">
+              {m.mitre_distribution.slice(0, 5).map((tech) => (
+                <li key={tech.technique_id}>
+                  <div className="flex items-baseline justify-between gap-2 text-xs">
+                    <span className="truncate">
+                      <span className="font-mono font-medium text-primary">{tech.technique_id}</span>{" "}
+                      <span className="text-muted-foreground">{tech.name}</span>
+                    </span>
+                    <span className="font-mono text-foreground">{tech.count}</span>
+                  </div>
+                  <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
+                    <div
+                      className="h-full rounded-full bg-primary"
+                      style={{ width: `${Math.round((tech.count / maxMitre) * 100)}%` }}
+                    />
+                  </div>
+                </li>
+              ))}
+            </ul>
           )}
         </Panel>
       </div>
 
-      {/* Dedicated Alerts Stream Panel with 3 Options & Real-Time Inspection */}
+      {/* 4. Recent incidents and recent alerts */}
       <Panel
-        title={`Alerts Stream — ${currentOption.label}`}
-        subtitle={`Showing ${filteredAlerts.length} of ${alerts.length} Wazuh alerts ingested during the ${currentOption.periodLabel.toLowerCase()}`}
+        title="Priority incident queue"
+        subtitle="Top 10 incidents ordered by SentinelIQ priority score (0–100)"
         bodyClassName="p-0"
         actions={
-          <div className="flex items-center gap-2">
-            {/* Quick 3-Option Pills inside the Panel Header */}
-            <div className="inline-flex rounded-md border border-border bg-surface p-0.5 text-xs">
-              {TIME_RANGES.map((opt) => (
-                <button
-                  key={opt.key}
-                  type="button"
-                  onClick={() => {
-                    setTimeRange(opt.key);
-                    setAlertsPage(1);
-                  }}
-                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors ${
-                    timeRange === opt.key
-                      ? "bg-primary text-primary-foreground font-semibold shadow-xs"
-                      : "text-muted-foreground hover:text-foreground hover:bg-surface-elevated"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-            <Link to="/alerts" className="text-xs text-primary hover:underline flex items-center gap-1 font-medium">
-              <span>Full Alerts Console</span>
-              <ExternalLink className="size-3" />
-            </Link>
-          </div>
+          <Link to="/incidents" className="text-xs text-primary hover:underline">
+            Open full queue
+          </Link>
         }
       >
-        {/* Filters Bar inside Alerts Panel */}
+        {incidentsQuery.isLoading ? (
+          <div className="p-4">
+            <LoadingState label="Loading incidents…" />
+          </div>
+        ) : incidentsQuery.data?.error ? (
+          <div className="p-4">
+            <ErrorState
+              title="Unable to load incidents"
+              detail={incidentsQuery.data.error}
+              onRetry={() => void incidentsQuery.refetch()}
+            />
+          </div>
+        ) : queue.length === 0 ? (
+          <div className="p-4">
+            <EmptyState title="No incidents in queue" description="Correlated incidents will appear here once ingested alerts are grouped." />
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[1040px] text-left text-[13px]">
+              <thead className="border-b border-border bg-surface">
+                <tr className="label-caps">
+                  <th className="px-4 py-2 font-medium">Incident</th>
+                  <th className="px-3 py-2 font-medium">Last seen</th>
+                  <th className="px-3 py-2 font-medium">Severity & uncertainty</th>
+                  <th className="px-3 py-2 font-medium">Title</th>
+                  <th className="px-3 py-2 font-medium">Host</th>
+                  <th className="px-3 py-2 font-medium">Alerts</th>
+                  <th className="px-3 py-2 font-medium">Priority</th>
+                  <th className="px-3 py-2 font-medium">MITRE</th>
+                  <th className="px-3 py-2 font-medium">Status</th>
+                </tr>
+              </thead>
+              <tbody>
+                {queue.map((inc) => (
+                  <tr key={inc.id} className="border-b border-border last:border-0 hover:bg-accent/40">
+                    <td className="px-4 py-2">
+                      <Link
+                        to="/incidents/$incidentId"
+                        params={{ incidentId: inc.id }}
+                        className="font-mono text-xs font-medium text-primary hover:underline"
+                      >
+                        #{inc.id}
+                      </Link>
+                    </td>
+                    <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{formatTime(inc.last_seen)}</td>
+                    <td className="px-3 py-2">
+                      <SeverityBadge severity={inc.severity} />
+                      <div className="mt-1">
+                        <AbstentionBadge incident={inc} compact />
+                      </div>
+                    </td>
+                    <td className="max-w-72 truncate px-3 py-2 text-foreground">
+                      <Link to="/incidents/$incidentId" params={{ incidentId: inc.id }} className="hover:text-primary">
+                        {inc.title}
+                      </Link>
+                    </td>
+                    <td className="px-3 py-2 font-mono text-xs">{inc.host}</td>
+                    <td className="px-3 py-2 font-mono text-xs">{inc.alert_count}</td>
+                    <td className="px-3 py-2 font-mono text-xs font-semibold text-foreground">{inc.priority_score}/100</td>
+                    <td className="px-3 py-2 font-mono text-xs text-primary">{inc.mitre_techniques[0] ?? "Not available"}</td>
+                    <td className="px-3 py-2">
+                      <StatusBadge status={inc.status} />
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Panel>
+
+      <Panel
+        title={`Recent alerts (${currentOption.label})`}
+        subtitle={`${filteredAlerts.length} matching of ${alerts.length} alerts in the selected window`}
+        bodyClassName="p-0"
+        actions={
+          <Link to="/alerts" className="inline-flex items-center gap-1 text-xs text-primary hover:underline">
+            Full Alerts console <ExternalLink className="size-3" aria-hidden />
+          </Link>
+        }
+      >
         <div className="flex flex-col gap-2 border-b border-border bg-surface/50 p-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="relative flex-1 max-w-sm">
+          <div className="relative max-w-sm flex-1">
             <Search className="absolute left-2.5 top-2.5 size-3.5 text-muted-foreground" aria-hidden />
             <Input
               value={alertSearch}
@@ -463,26 +606,23 @@ function OverviewPage() {
                 setAlertSearch(e.target.value);
                 setAlertsPage(1);
               }}
-              placeholder={`Filter ${currentOption.label.toLowerCase()} alerts...`}
-              className="h-8 pl-8 text-xs bg-background"
+              placeholder="Filter recent alerts by rule, host, IP…"
+              className="h-8 bg-background pl-8 text-xs"
             />
           </div>
-
-          <div className="flex items-center gap-1.5 overflow-x-auto text-xs">
-            <span className="text-[11px] text-muted-foreground mr-1 flex items-center gap-1">
-              <SlidersHorizontal className="size-3" /> Severity:
-            </span>
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <button
               type="button"
               onClick={() => {
                 setSelectedSeverity("all");
                 setAlertsPage(1);
               }}
-              className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+              className={cn(
+                "rounded-sm border px-2 py-0.5 text-[11px] font-medium transition-colors",
                 selectedSeverity === "all"
-                  ? "bg-primary/15 text-primary border border-primary/30"
-                  : "text-muted-foreground hover:text-foreground"
-              }`}
+                  ? "border-primary/40 bg-primary/12 text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground",
+              )}
             >
               All ({alerts.length})
             </button>
@@ -496,11 +636,12 @@ function OverviewPage() {
                     setSelectedSeverity(sev);
                     setAlertsPage(1);
                   }}
-                  className={`px-2 py-0.5 rounded text-[11px] font-medium transition-colors ${
+                  className={cn(
+                    "rounded-sm border px-2 py-0.5 text-[11px] font-medium transition-colors",
                     selectedSeverity === sev
-                      ? `${severityMeta[sev].badge} font-semibold border`
-                      : "text-muted-foreground hover:text-foreground"
-                  }`}
+                      ? severityMeta[sev].badge
+                      : "border-transparent text-muted-foreground hover:text-foreground",
+                  )}
                 >
                   {severityMeta[sev].label} ({count})
                 </button>
@@ -509,244 +650,158 @@ function OverviewPage() {
           </div>
         </div>
 
-        {/* Alerts Table */}
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[1080px] text-left text-[13px]">
-            <thead className="border-b border-border bg-surface">
-              <tr className="label-caps">
-                <th className="px-4 py-2 font-medium">Alert ID</th>
-                <th className="px-3 py-2 font-medium">Timestamp</th>
-                <th className="px-3 py-2 font-medium">Rule</th>
-                <th className="px-3 py-2 font-medium">Severity</th>
-                <th className="px-3 py-2 font-medium">Host / Agent</th>
-                <th className="px-3 py-2 font-medium">Source IP</th>
-                <th className="px-3 py-2 font-medium">Event Type</th>
-                <th className="px-3 py-2 font-medium">Correlation</th>
-                <th className="px-3 py-2 font-medium text-right">Details</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredAlerts.length === 0 ? (
-                <tr>
-                  <td colSpan={9} className="py-8 text-center text-muted-foreground text-xs">
-                    <AlertTriangle className="size-5 mx-auto mb-2 text-muted-foreground/60" />
-                    No alerts found for <span className="font-semibold">{currentOption.label}</span>
-                    {alertSearch && ` matching "${alertSearch}"`}.
-                    {timeRange === "24h" && (
-                      <div className="mt-2">
-                        <button
-                          type="button"
-                          onClick={() => setTimeRange("7d")}
-                          className="text-primary hover:underline text-xs mr-3 font-medium"
+        {alertsQuery.isLoading ? (
+          <div className="p-4">
+            <LoadingState label="Loading alerts…" />
+          </div>
+        ) : alertsQuery.data?.error ? (
+          <div className="p-4">
+            <ErrorState
+              title="Unable to load alerts"
+              detail={alertsQuery.data.error}
+              onRetry={() => void alertsQuery.refetch()}
+            />
+          </div>
+        ) : filteredAlerts.length === 0 ? (
+          <div className="p-4">
+            <EmptyState
+              title={`No alerts found for ${currentOption.label}`}
+              description={alertSearch ? `No results matched "${alertSearch}".` : "Try a wider time window to view earlier ingested Wazuh alerts."}
+              action={
+                timeRange !== "30d" ? (
+                  <div className="flex gap-2">
+                    <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setTimeRange("7d")}>
+                      Last 7d
+                    </Button>
+                    <Button variant="outline" size="sm" className="h-7 text-xs" onClick={() => setTimeRange("30d")}>
+                      Last 30d
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+            />
+          </div>
+        ) : (
+          <>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[980px] text-left text-[13px]">
+                <thead className="border-b border-border bg-surface">
+                  <tr className="label-caps">
+                    <th className="px-4 py-2 font-medium">Timestamp</th>
+                    <th className="px-3 py-2 font-medium">Severity</th>
+                    <th className="px-3 py-2 font-medium">Rule ID</th>
+                    <th className="px-3 py-2 font-medium">Event / description</th>
+                    <th className="px-3 py-2 font-medium">Host</th>
+                    <th className="px-3 py-2 font-medium">Source IP</th>
+                    <th className="px-3 py-2 font-medium">Status</th>
+                    <th className="px-3 py-2 text-right font-medium">Details</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {paginatedAlerts.map((a) => {
+                    const isExpanded = expandedAlert === a.id;
+                    return (
+                      <Fragment key={a.id}>
+                        <tr
+                          onClick={() => setExpandedAlert(isExpanded ? null : a.id)}
+                          className={cn(
+                            "cursor-pointer border-b border-border last:border-0 hover:bg-accent/40",
+                            isExpanded && "bg-accent/25",
+                          )}
                         >
-                          → Try Last 7 Days
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setTimeRange("30d")}
-                          className="text-primary hover:underline text-xs font-medium"
-                        >
-                          → Try Last 30 Days
-                        </button>
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              ) : (
-                paginatedAlerts.map((a) => {
-                  const isExpanded = expandedAlert === a.id;
-                  return (
-                    <Fragment key={a.id}>
-                      <tr
-                        onClick={() => setExpandedAlert(isExpanded ? null : a.id)}
-                        className={`cursor-pointer border-b border-border last:border-0 hover:bg-accent/40 transition-colors ${
-                          isExpanded ? "bg-accent/25" : ""
-                        }`}
-                      >
-                        <td className="px-4 py-2 font-mono text-xs text-primary font-semibold">#{a.id}</td>
-                        <td className="px-3 py-2 font-mono text-[11px] text-muted-foreground">
-                          {formatDateTime(a.timestamp)}
-                        </td>
-                        <td className="px-3 py-2">
-                          <span className="font-mono text-xs text-foreground mr-1.5">{a.rule_id}</span>
-                          <span className="text-xs text-muted-foreground line-clamp-1">{a.rule_description}</span>
-                        </td>
-                        <td className="px-3 py-2">
-                          <SeverityBadge severity={a.severity} />
-                        </td>
-                        <td className="px-3 py-2 font-mono text-xs">{a.host}</td>
-                        <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{a.source_ip ?? "—"}</td>
-                        <td className="px-3 py-2 text-xs text-muted-foreground">{eventTypeLabel(a.event_type)}</td>
-                        <td className="px-3 py-2">
-                          <CorrelationBadge status={a.correlation_status} />
-                        </td>
-                        <td className="px-3 py-2 text-right">
-                          <button
-                            type="button"
-                            aria-label={isExpanded ? "Collapse alert details" : "Expand alert details"}
-                            className="text-muted-foreground hover:text-foreground p-1"
-                          >
-                            {isExpanded ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-                          </button>
-                        </td>
-                      </tr>
-
-                      {/* Expandable Alert Detail View */}
-                      {isExpanded && (
-                        <tr key={`${a.id}-details`} className="border-b border-border bg-surface/80">
-                          <td colSpan={9} className="px-4 py-3">
-                            <div className="grid gap-3 text-xs md:grid-cols-4 bg-card/60 p-3 rounded border border-border">
-                              <div>
-                                <span className="label-caps block text-[10px] text-muted-foreground mb-0.5">
-                                  Rule Description
-                                </span>
-                                <p className="font-medium text-foreground">{a.rule_description || "—"}</p>
+                          <td className="whitespace-nowrap px-4 py-2 font-mono text-[11px] text-muted-foreground">
+                            {formatDateTimeWithZone(a.timestamp)}
+                          </td>
+                          <td className="px-3 py-2">
+                            <SeverityBadge severity={a.severity} />
+                          </td>
+                          <td className="px-3 py-2 font-mono text-xs text-foreground">{a.rule_id}</td>
+                          <td className="max-w-80 truncate px-3 py-2 text-xs text-foreground">
+                            {valueOrUnavailable(a.rule_description)}
+                          </td>
+                          <td className="px-3 py-2 font-mono text-xs">{valueOrUnavailable(a.host)}</td>
+                          <td className="px-3 py-2 font-mono text-xs text-muted-foreground">
+                            {valueOrUnavailable(a.source_ip)}
+                          </td>
+                          <td className="px-3 py-2">
+                            <CorrelationBadge status={a.correlation_status} />
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              aria-label={isExpanded ? "Collapse alert details" : "Expand alert details"}
+                              className="p-1 text-muted-foreground hover:text-foreground"
+                            >
+                              {isExpanded ? <ChevronUp className="size-3.5" aria-hidden /> : <ChevronDown className="size-3.5" aria-hidden />}
+                            </button>
+                          </td>
+                        </tr>
+                        {isExpanded && (
+                          <tr className="border-b border-border bg-surface/70">
+                            <td colSpan={8} className="px-4 py-3">
+                              <div className="grid gap-3 rounded-sm border border-border bg-card/70 p-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+                                <div>
+                                  <span className="label-caps block">Event type</span>
+                                  <p className="mt-0.5 text-foreground">{eventTypeLabel(a.event_type)}</p>
+                                </div>
+                                <div>
+                                  <span className="label-caps block">Username / actor</span>
+                                  <p className="mt-0.5 font-mono text-foreground">{valueOrUnavailable(a.username)}</p>
+                                </div>
+                                <div>
+                                  <span className="label-caps block">Destination IP</span>
+                                  <p className="mt-0.5 font-mono text-foreground">{valueOrUnavailable(a.destination_ip)}</p>
+                                </div>
+                                <div>
+                                  <span className="label-caps block">Related incident</span>
+                                  {a.incident_id ? (
+                                    <Link
+                                      to="/incidents/$incidentId"
+                                      params={{ incidentId: a.incident_id }}
+                                      className="mt-0.5 inline-flex items-center gap-1 font-mono text-primary hover:underline"
+                                    >
+                                      #{a.incident_id} <ExternalLink className="size-3" aria-hidden />
+                                    </Link>
+                                  ) : (
+                                    <p className="mt-0.5 text-muted-foreground">Uncorrelated</p>
+                                  )}
+                                </div>
                               </div>
-                              <div>
-                                <span className="label-caps block text-[10px] text-muted-foreground mb-0.5">
-                                  Username / Actor
-                                </span>
-                                <p className="font-mono text-foreground">{a.username ?? "—"}</p>
-                              </div>
-                              <div>
-                                <span className="label-caps block text-[10px] text-muted-foreground mb-0.5">
-                                  Destination IP
-                                </span>
-                                <p className="font-mono text-foreground">{a.destination_ip ?? "—"}</p>
-                              </div>
-                              <div>
-                                <span className="label-caps block text-[10px] text-muted-foreground mb-0.5">
-                                  Correlated Incident
-                                </span>
-                                {a.incident_id ? (
-                                  <Link
-                                    to="/incidents/$incidentId"
-                                    params={{ incidentId: a.incident_id }}
-                                    className="font-mono text-primary font-semibold hover:underline inline-flex items-center gap-1"
-                                  >
-                                    <span>{a.incident_id}</span>
-                                    <ExternalLink className="size-3" />
-                                  </Link>
-                                ) : (
-                                  <span className="text-muted-foreground">Uncorrelated alert</span>
-                                )}
-                              </div>
-                            </div>
-                            {a.raw && (
                               <div className="mt-2.5">
                                 <JsonViewer data={a.raw} />
                               </div>
-                            )}
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Alerts Pagination & Summary Footer */}
-        {filteredAlerts.length > 0 && (
-          <div className="flex items-center justify-between border-t border-border bg-surface px-4 py-2 text-xs text-muted-foreground">
-            <div>
-              Showing{" "}
-              <span className="font-medium text-foreground">
-                {(alertsPage - 1) * alertsPerPage + 1}-
-                {Math.min(alertsPage * alertsPerPage, filteredAlerts.length)}
-              </span>{" "}
-              of <span className="font-medium text-foreground">{filteredAlerts.length}</span> alerts in{" "}
-              <span className="font-semibold text-foreground">{currentOption.label}</span>
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    );
+                  })}
+                </tbody>
+              </table>
             </div>
-            {totalAlertPages > 1 && (
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  disabled={alertsPage <= 1}
-                  onClick={() => setAlertsPage((p) => Math.max(1, p - 1))}
-                  className="rounded border border-border px-2 py-0.5 text-xs font-medium disabled:opacity-40 hover:bg-accent/40"
-                >
-                  Previous
-                </button>
-                <span className="font-mono text-xs px-1">
-                  {alertsPage} / {totalAlertPages}
-                </span>
-                <button
-                  type="button"
-                  disabled={alertsPage >= totalAlertPages}
-                  onClick={() => setAlertsPage((p) => Math.min(totalAlertPages, p + 1))}
-                  className="rounded border border-border px-2 py-0.5 text-xs font-medium disabled:opacity-40 hover:bg-accent/40"
-                >
-                  Next
-                </button>
-              </div>
-            )}
-          </div>
+            <div className="flex items-center justify-between border-t border-border bg-surface px-4 py-2 text-xs text-muted-foreground">
+              <span>
+                Showing {(currentPage - 1) * alertsPerPage + 1}–{Math.min(currentPage * alertsPerPage, filteredAlerts.length)} of {filteredAlerts.length}
+              </span>
+              {totalAlertPages > 1 && (
+                <div className="flex items-center gap-1.5">
+                  <Button variant="outline" size="sm" className="h-7 text-xs" disabled={currentPage <= 1} onClick={() => setAlertsPage((p) => Math.max(1, p - 1))}>
+                    Previous
+                  </Button>
+                  <span className="px-1 font-mono text-xs">{currentPage} / {totalAlertPages}</span>
+                  <Button variant="outline" size="sm" className="h-7 text-xs" disabled={currentPage >= totalAlertPages} onClick={() => setAlertsPage((p) => Math.min(totalAlertPages, p + 1))}>
+                    Next
+                  </Button>
+                </div>
+              )}
+            </div>
+          </>
         )}
       </Panel>
 
-      {/* Priority Incident Queue */}
-      <Panel
-        title="Priority incident queue"
-        subtitle="Ordered by XGBoost priority score"
-        bodyClassName="p-0"
-        actions={
-          <Link to="/incidents" className="text-xs text-primary hover:underline">
-            Open full queue
-          </Link>
-        }
-      >
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[1080px] text-left text-[13px]">
-            <thead className="border-b border-border bg-surface">
-              <tr className="label-caps">
-                <th className="px-4 py-2 font-medium">Incident</th>
-                <th className="px-3 py-2 font-medium">Time</th>
-                <th className="px-3 py-2 font-medium">Severity</th>
-                <th className="px-3 py-2 font-medium">Title</th>
-                <th className="px-3 py-2 font-medium">Host</th>
-                <th className="px-3 py-2 font-medium">Source IP</th>
-                <th className="px-3 py-2 font-medium">Alerts</th>
-                <th className="px-3 py-2 font-medium">MITRE</th>
-                <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Analyst</th>
-              </tr>
-            </thead>
-            <tbody>
-              {queue.map((inc) => (
-                <tr key={inc.id} className="border-b border-border last:border-0 hover:bg-accent/40">
-                  <td className="px-4 py-2">
-                    <Link
-                      to="/incidents/$incidentId"
-                      params={{ incidentId: inc.id }}
-                      className="font-mono text-xs text-primary hover:underline"
-                    >
-                      {inc.id}
-                    </Link>
-                  </td>
-                  <td className="px-3 py-2 font-mono text-xs text-muted-foreground">{formatTime(inc.last_seen)}</td>
-                  <td className="px-3 py-2">
-                    <SeverityBadge severity={inc.severity} />
-                    <div className="mt-1">
-                      <AbstentionBadge incident={inc} compact />
-                    </div>
-                  </td>
-                  <td className="max-w-72 truncate px-3 py-2 text-foreground">{inc.title}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{inc.host}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{inc.source_ip ?? "—"}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{inc.alert_count}</td>
-                  <td className="px-3 py-2 font-mono text-xs text-primary">{inc.mitre_techniques[0] ?? "—"}</td>
-                  <td className="px-3 py-2">
-                    <StatusBadge status={inc.status} />
-                  </td>
-                  <td className="px-3 py-2 text-xs text-muted-foreground">{inc.assigned_analyst ?? "Unassigned"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      <Panel title="Processing pipeline" subtitle="Wazuh Alert Collection → Alert Correlation → Incident Prioritisation → Explainable AI → Analyst Investigation">
+        <PipelineFlow />
       </Panel>
     </div>
   );

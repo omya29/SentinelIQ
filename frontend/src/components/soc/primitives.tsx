@@ -1,7 +1,8 @@
 import { cn } from "@/lib/utils";
 import type { ReactNode } from "react";
-import { Info } from "lucide-react";
+import { AlertCircle, Inbox, Info, Loader2, RefreshCw } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { Button } from "@/components/ui/button";
 import {
   componentStateMeta,
   correlationMeta,
@@ -135,25 +136,95 @@ export function PageHeader({
   );
 }
 
-export function AwaitingBackend({ label = "Awaiting backend data" }: { label?: string }) {
-  const bars = [62, 88, 45, 74, 30, 56];
+export function LoadingState({ label = "Loading data…", className }: { label?: string; className?: string }) {
   return (
-    <div className="flex h-full min-h-24 flex-col gap-3 py-1" role="status" aria-label={label}>
-      <div className="flex flex-1 items-end gap-2">
-        {bars.map((h, i) => (
-          <div
-            key={i}
-            className="flex-1 animate-pulse rounded-sm bg-secondary"
-            style={{ height: `${h}%`, minHeight: 12, animationDelay: `${i * 120}ms` }}
-          />
-        ))}
-      </div>
-      <div className="space-y-1.5">
-        <div className="h-2 w-2/3 animate-pulse rounded-sm bg-secondary" />
-        <div className="h-2 w-1/3 animate-pulse rounded-sm bg-secondary" />
-      </div>
-      <p className="font-mono text-[10px] tracking-wider text-muted-foreground">{label.toUpperCase()} · NO VALUE ESTIMATED</p>
+    <div
+      className={cn("flex min-h-24 items-center justify-center gap-2 py-6 text-xs text-muted-foreground", className)}
+      role="status"
+      aria-live="polite"
+    >
+      <Loader2 className="size-4 animate-spin text-primary" aria-hidden />
+      <span>{label}</span>
     </div>
+  );
+}
+
+export function EmptyState({
+  title,
+  description,
+  action,
+  icon,
+  className,
+}: {
+  title: string;
+  description?: string;
+  action?: ReactNode;
+  icon?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <div
+      className={cn(
+        "flex min-h-24 flex-col items-center justify-center gap-1.5 rounded-md border border-dashed border-border bg-surface/40 px-4 py-6 text-center",
+        className,
+      )}
+    >
+      <span className="text-muted-foreground">{icon ?? <Inbox className="size-4" aria-hidden />}</span>
+      <p className="text-xs font-medium text-foreground">{title}</p>
+      {description && <p className="max-w-md text-[11px] leading-relaxed text-muted-foreground">{description}</p>}
+      {action && <div className="mt-1.5">{action}</div>}
+    </div>
+  );
+}
+
+export function ErrorState({
+  title = "Unable to load data",
+  detail,
+  onRetry,
+  className,
+}: {
+  title?: string;
+  detail?: string;
+  onRetry?: () => void;
+  className?: string;
+}) {
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "flex flex-col items-start gap-2 rounded-md border border-critical/35 bg-critical-soft px-4 py-3 text-xs sm:flex-row sm:items-center sm:justify-between",
+        className,
+      )}
+    >
+      <div className="flex items-start gap-2">
+        <AlertCircle className="mt-0.5 size-4 shrink-0 text-critical" aria-hidden />
+        <div>
+          <p className="font-medium text-foreground">{title}</p>
+          {detail && <p className="mt-0.5 text-[11px] text-muted-foreground">{detail}</p>}
+        </div>
+      </div>
+      {onRetry && (
+        <Button variant="outline" size="sm" className="h-7 shrink-0 gap-1.5 text-xs" onClick={onRetry}>
+          <RefreshCw className="size-3" aria-hidden /> Retry
+        </Button>
+      )}
+    </div>
+  );
+}
+
+export function AwaitingBackend({
+  label = "Data not available",
+  description = "No value has been returned by the SentinelIQ backend for this view. Nothing is estimated in the frontend.",
+}: {
+  label?: string;
+  description?: string;
+}) {
+  return (
+    <EmptyState
+      title={label}
+      description={description}
+      icon={<Info className="size-4" aria-hidden />}
+    />
   );
 }
 
@@ -161,12 +232,13 @@ export function KeyValue({ label, value, mono }: { label: string; value: ReactNo
   return (
     <div className="min-w-0">
       <p className="label-caps">{label}</p>
-      <p className={cn("mt-0.5 truncate text-sm text-foreground", mono && "font-mono text-[13px]")}>{value}</p>
+      <div className={cn("mt-0.5 truncate text-sm text-foreground", mono && "font-mono text-[13px]")}>{value}</div>
     </div>
   );
 }
 
 export function ScoreMeter({ score, severity }: { score: number; severity: Severity }) {
+  const clamped = Math.max(0, Math.min(100, Number.isFinite(score) ? score : 0));
   return (
     <div className="w-full">
       <div className="flex items-baseline justify-between">
@@ -176,7 +248,7 @@ export function ScoreMeter({ score, severity }: { score: number; severity: Sever
       <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-secondary">
         <div
           className={cn("h-full rounded-full", severityMeta[severity].bar)}
-          style={{ width: `${Math.max(0, Math.min(100, score))}%` }}
+          style={{ width: `${clamped}%` }}
         />
       </div>
     </div>
